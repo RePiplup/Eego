@@ -95,7 +95,56 @@ int wmain(int argc,wchar_t**argv){
       result<<"\"maxActiveTasks\":"<<service.max_active_tasks();
      }
      else if(op=="events"){auto batch=service.events(req.get<uint64_t>("afterSeq",0),req.get<std::string>("instanceId",""));result<<"\"schemaVersion\":3,\"instanceId\":"<<quote(batch.instanceId)<<",\"latestSeq\":"<<batch.latestSeq<<",\"resetRequired\":"<<json_bool(batch.resetRequired)<<",\"events\":[";bool first=true;for(auto const&e:batch.events){if(!first)result<<',';first=false;result<<"{\"seq\":"<<e.seq<<",\"type\":"<<quote(e.type)<<",\"taskId\":"<<e.taskId;if(e.task)result<<",\"task\":"<<snapshot(*e.task);result<<'}';}result<<']';}
-     else if(op=="create"){auto url=req.get<std::string>("url");if(url.empty()||url.size()>8192)throw std::runtime_error("invalid URL length");auto filename=req.get<std::string>("filename", "");auto ids=service.create(browser_bridge::wide(url),req.get<std::string>("destination", "").empty()?qt_library::downloads(service.data_dir):fs::u8path(req.get<std::string>("destination")),filename.empty()?std::wstring{}:browser_bridge::wide(filename));result<<"\"id\":"<<ids.back();service.start_next();}
+     else if(op=="browserUpdate"){
+      auto url=req.get<std::string>("url");
+      auto state=req.get<std::string>("state");
+      auto path=fs::u8path(req.get<std::string>("path"));
+      auto received=req.get<int64_t>("received");
+      auto total=req.get<int64_t>("total");
+      int id=req.get<int>("id");
+      browser_bridge::normalize(browser_bridge::wide(url));
+      if(url.rfind("magnet:",0)==0 || received<0 || total<0 ||
+         (state!="complete" && state!="in_progress" && state!="interrupted"))
+        throw std::runtime_error("invalid browser transfer");
+      if(state=="complete" && (!path.is_absolute() || !fs::is_regular_file(path) ||
+         fs::is_symlink(path) || fs::file_size(path)!=uint64_t(received)))
+        throw std::runtime_error("browser file unavailable");
+      if(id==0 && state=="complete"){
+        id=service.create(browser_bridge::wide(url),fs::u8path(req.get<std::string>("destination")),path.filename().wstring()).back();
+        auto &fresh=service.find(id);
+        fresh.status=4;
+        fresh.control.browser_download=true;
+      }
+      auto &task=service.find(id);
+      if(task.removing || task.url!=url || !task.control.browser_download || task.status!=4 ||
+         !task.expected.empty() || !task.inventory.entries.empty())
+        throw std::runtime_error("browser task changed");
+      task.bytes=received;
+      task.total=total;
+      task.browser_update=state=="in_progress"?GetTickCount64():0;
+      if(state=="complete"){
+        task.browser_file=path.u8string();
+        task.total=received;
+        task.status=7;
+        task.error.clear();
+      }else task.error="请在浏览器下载记录中查看传输状态";
+      if(!task.browser_update)service.persist();
+      service.publish_changes(true);
+      result<<"\"id\":"<<id;
+     }
+     else if(op=="create"){
+      auto url=req.get<std::string>("url");
+      if(url.empty()||url.size()>8192)throw std::runtime_error("invalid URL length");
+      auto filename=req.get<std::string>("filename", "");
+      auto destination=req.get<std::string>("destination", "");
+      bool browserDownload=req.get<bool>("browserDownload",false);
+      auto ids=service.create(browser_bridge::wide(url),
+          destination.empty()?qt_library::downloads(service.data_dir):fs::u8path(destination),
+          filename.empty()?std::wstring{}:browser_bridge::wide(filename));
+      for(auto id:ids)service.find(id).control.browser_download=browserDownload;
+      result<<"\"id\":"<<ids.back();
+      service.start_next();
+     }
      else if(op=="torrent") {
       auto source=fs::u8path(req.get<std::string>("file"));
       if(!fs::is_regular_file(source)||fs::file_size(source)>16*1024*1024)throw std::runtime_error("invalid torrent file (maximum 16 MiB)");
@@ -119,7 +168,12 @@ int wmain(int argc,wchar_t**argv){
       }
       result<<"\"id\":"<<id;
      }
-     else if(op=="pause"||op=="resume"||op=="retry"){service.action(req.get<int>("id"),op);result<<"\"accepted\":true";service.start_next();}
+     else if(op=="pause"||op=="resume"||op=="retry"){
+      int id=req.get<int>("id");
+      service.action(id,op);
+      if(op=="retry" && req.get<bool>("browserDownload",false))service.find(id).control.browser_download=true;
+      result<<"\"accepted\":true";service.start_next();
+     }
      else if(op=="batch") {
       auto action=req.get<std::string>("action");
       if(action!="remove"&&action!="pause"&&action!="resume"&&action!="retry")throw std::runtime_error("invalid batch action");

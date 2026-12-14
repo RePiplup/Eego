@@ -324,7 +324,9 @@ void TaskService::save_tasks() {
     auto &t=*p;
     out<<t.id<<' '<<t.status<<' '<<t.bytes<<' '<<t.total<<' '
        <<std::quoted(t.url)<<' '<<std::quoted(t.path)<<' '<<std::quoted(t.expected)<<' '
-       <<std::quoted(t.digest)<<' '<<std::quoted(t.error)<<'\n';
+       <<std::quoted(t.digest)<<' '<<std::quoted(t.error);
+    if(t.status==7)out<<' '<<std::quoted(t.browser_file);
+    out<<'\n';
   }
   core::save_record(data_dir/L"tasks.record",out.str());
 }
@@ -359,10 +361,21 @@ void TaskService::load_tasks() {
     auto t=std::make_unique<Task>();
     if(!(in>>t->id>>t->status>>t->bytes>>t->total>>std::quoted(t->url)>>std::quoted(t->path)
          >>std::quoted(t->expected)>>std::quoted(t->digest)>>std::quoted(t->error)) ||
-       t->id<=previous || t->id>=next_id || t->status<0 || t->status>6)
+       t->id<=previous || t->id>=next_id || t->status<0 || t->status>7)
       throw std::runtime_error("invalid task record; original data preserved");
     previous=t->id;
     init_inventory(*t);
+    if(t->status==7){
+      // The browser owns this file. Its actual path is stored separately from
+      // the reserved native target and must never enter our deletion inventory.
+      if(!(in>>std::quoted(t->browser_file)) || t->inventory.magnet)
+        throw std::runtime_error("invalid browser download record");
+      std::error_code ec;
+      auto file=fs::u8path(t->browser_file);
+      if(!file.is_absolute() || !fs::is_regular_file(file,ec) || fs::file_size(file,ec)!=t->total || ec){
+        t->status=4;t->error="浏览器保存的文件已移动或大小改变";t->browser_file.clear();
+      }
+    }
     if(fs::exists(data_dir/("completion-"+std::to_string(t->id)+".record")))receipt(*t);
     if(t->inventory.magnet)prepare_existing_layout(*t,data_dir);
     if(t->status==0||t->status==1) { t->status=2; t->error="重开后已暂停，点击恢复继续"; }
@@ -443,6 +456,11 @@ void TaskService::start_next() {
 }
 bool TaskService::poll() {
   bool changed=false,active=false;
+  for(auto &task:tasks_)if(task->browser_update && GetTickCount64()-task->browser_update>60000){
+    task->browser_update=0;
+    task->error="浏览器传输状态已中断，请查看浏览器下载记录";
+    changed=true;
+  }
   std::vector<Task*> completed;
   for(auto &p:tasks_)if(p->status==1) {
     auto &t=*p;
@@ -589,7 +607,7 @@ void TaskService::action(int id,std::string const&a){
   if(closing||storage_failed)throw std::runtime_error("task service unavailable");
   auto&t=find(id);if(t.removing)throw std::runtime_error("task being removed");
   if(a=="pause"&&(t.status==0||t.status==1)){if(t.status==1)t.control.pause=true;else t.status=2;}
-  else if((a=="resume"&&t.status==2)||(a=="retry"&&(t.status==4||t.status==6))){t.status=0;t.error.clear();}
+  else if(!t.browser_update && ((a=="resume"&&t.status==2)||(a=="retry"&&(t.status==4||t.status==6)))){t.status=0;t.error.clear();}
   else throw std::runtime_error("invalid action for task state");
   persist();publish_changes(true);
 }
@@ -613,9 +631,22 @@ TaskSnapshot TaskService::snapshot(ServiceTask const&t)const {
  s.bytes=t.bytes;if(t.total)s.total=t.total;s.speed=t.speed;s.digest=t.digest;
  s.pause=(t.status==0||t.status==1)&&!closing&&!storage_failed;s.resume=t.status==2&&!closing&&!storage_failed;s.retry=(t.status==4||t.status==6)&&!closing&&!storage_failed;s.selectFiles=can_select(t)&&!closing&&!storage_failed;
  s.remove=!t.removing&&!closing&&!storage_failed;
+ if(!t.removing && (t.browser_update || t.status==7)){
+   s.status=t.status==7?"completed":"downloading";
+   s.recovery.state="browser";
+   s.recovery.message="由浏览器传输和保存。移除记录时保留浏览器文件。";
+   s.retry=s.resume=s.pause=false;
+   if(t.status==7){
+     s.path=t.browser_file;
+     s.name=fs::u8path(s.path).filename().u8string();
+   }
+   FileSnapshot file;file.name=s.name;file.path=s.path;file.size=s.total;file.completed=s.bytes;
+   s.files.push_back(std::move(file));
+   return s;
+ }
  if(t.removing)s.pause=s.resume=s.retry=s.selectFiles=false;
  s.pauseRequested=t.status==1&&t.control.pause;s.dhtNodes=t.control.bt_dht_nodes;s.peers=t.control.bt_peers;s.candidates=t.control.bt_candidates;s.trackerErrors=t.control.bt_tracker_errors;
- if(s.status=="failed"){s.errorCode=t.status==6?"METADATA_TIMEOUT":"NATIVE_ERROR";s.errorMessage=t.error;s.retryable=s.retry;}
+ if(s.status=="failed"){s.errorCode=t.browser_authorization_needed?"BROWSER_AUTHORIZATION_REQUIRED":t.status==6?"METADATA_TIMEOUT":"NATIVE_ERROR";s.errorMessage=t.error;s.retryable=s.retry;}
  if(s.errorMessage=="server returned an HTML page, not a downloadable file; check the link in browser")
    s.errorMessage="此地址返回了网页。请在原网页点击文件下载按钮，或使用文件的直接下载地址。";
  auto&r=s.recovery;r.canResume=s.resume;r.canRetry=s.retry;

@@ -91,6 +91,9 @@ inline DWORD_PTR handoff(std::wstring const&input, std::wstring const&payload, s
 #endif
 #ifdef HBT_QT_DESKTOP
   if(!qt_target(target))return 0;
+  DWORD pid=0;
+  GetWindowThreadProcessId(target,&pid);
+  if(pid)AllowSetForegroundWindow(pid);
 #endif
   return exchange(target,payload.empty()?url:payload,payload.empty()?0x48425437:0x48425439);
 }

@@ -6,7 +6,7 @@ const http = require('node:http');
 const path = require('node:path');
 const {chromium} = require('C:/Users/12534/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright');
 const root = path.resolve(__dirname, '../..');
-const installed = path.join(root, 'dist/Eego');
+const installed = path.resolve(process.argv[2] || path.join(root, 'dist/Eego'));
 const run = fs.mkdtempSync(path.join(root, 'artifacts/test-runs/eego-capture-'));
 const ext = path.join(run, 'browser/extension');
 const name = 'org.handmadebt.test_' + path.basename(run).slice(-6).toLowerCase();
@@ -34,8 +34,16 @@ async function main() {
   const server = http.createServer((req,res) => {
     if (req.url === '/') {
       res.writeHead(200,{'Content-Type':'text/html'});
-      res.end('<a href="'+archivePath+'">Download</a>');
+      res.end('<a href="'+archivePath+'">Download</a> <a download="generated.txt" id="generated">Generated</a>'+
+        '<script>document.getElementById("generated").href=URL.createObjectURL(new Blob(["generated"]))</script>'+
+        '<a href="/tiny.txt">Tiny</a> <a href="/protected.pdf">Protected</a>');
       return;
+    }
+    if(req.url==='/tiny.txt'){
+      res.writeHead(200,{'Content-Disposition':'attachment; filename="tiny.txt"'});res.end('tiny');return;
+    }
+    if(req.url==='/protected.pdf' && !req.headers['sec-fetch-mode']){
+      res.writeHead(403);res.end();return;
     }
     res.writeHead(200,{'Content-Type':'application/octet-stream','Content-Length':bytes.length,
       'Content-Disposition':'attachment'});
@@ -59,6 +67,30 @@ async function main() {
     const base = 'http://127.0.0.1:'+server.address().port;
     const page = context.pages()[0];
     await page.goto(base);
+    if(process.argv[3]){
+      const generated=process.argv[3]==='Generated';
+      const protectedFile=process.argv[3]==='Protected';
+      const filename=generated?'generated.txt':protectedFile?'protected.pdf':'tiny.txt';
+      await page.getByRole('link',{name:process.argv[3],exact:true}).click();
+      const record=path.join(run,'userdata/tasks.record');
+      try {
+        await until(()=>{
+          if(!fs.existsSync(record))return false;
+          const tasks=fs.readFileSync(record,'utf8');
+          return tasks.includes(filename)&& (protectedFile||generated ? /^1 7 /m : /^1 [37] /m).test(tasks);
+        });
+        await until(()=>['Downloads','browser-downloads'].some(dir=>{
+          const p=path.join(run,dir,filename);
+          return fs.existsSync(p)&&fs.readFileSync(p).equals(protectedFile?bytes:Buffer.from(generated?'generated':'tiny'));
+        }));
+        await until(async()=>!!(await sw.evaluate(()=>chrome.storage.local.get('lastResult'))).lastResult);
+        assert.equal(['Downloads','browser-downloads'].filter(dir=>fs.existsSync(path.join(run,dir,filename))).length,1);
+        console.log('PASS cold start and verified file:',filename);
+      } finally {
+        console.log(await sw.evaluate(()=>chrome.storage.local.get('lastResult')));
+      }
+      return;
+    }
     await page.getByRole('link',{name:'Download'}).click();
     await until(async () => {
       const s = await sw.evaluate(() => chrome.storage.local.get('lastResult'));

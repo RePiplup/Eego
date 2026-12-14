@@ -283,7 +283,7 @@ int http_download(std::string const &url, std::string const &path, int segments,
   // A fresh compatibility retry uses one complete representation. Some CDNs
   // compute a different ETag for every byte range, making If-Range unusable.
   bool resume = std::filesystem::exists(checkpoint);
-  bool whole_file_retry = false;
+  bool whole_file_retry = control && control->browser_download && !resume;
   if (resume) {
     auto record = load_record(checkpoint);
     whole_file_retry = record.rfind("HTTPWHOLE2\n", 0) == 0 || record.rfind("HTTPSTREAM1 ", 0) == 0;
@@ -306,6 +306,14 @@ int http_download(std::string const &url, std::string const &path, int segments,
       }
     }
     if (!initial) throw;
+  }
+  if (!resume && !stop_after && !whole_file_retry && initial->header->getStatusCode() == 206) {
+    auto validator = initial->header->find(aria2::HttpHeader::ETAG);
+    if (validator.empty() || validator.rfind("W/", 0) == 0) {
+      validate(*initial, 0, 0, initial->header->getRange().entityLength, "");
+      whole_file_retry = true;
+      initial.emplace(url, "", "", auth, false, address);
+    }
   }
   Response &probe = *initial;
   if (whole_file_retry && probe.header->getStatusCode() != 200)

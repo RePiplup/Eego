@@ -46,7 +46,10 @@ el('dismissAuth').onclick=async()=>{
   await renderAuthorization();
 };
 el('url').addEventListener('input',renderAuthorization);
-chrome.storage.onChanged.addListener((changes,area)=>{if(area==='session'&&(changes.authorizationHint||changes.authorizationContext))renderAuthorization();});
+chrome.storage.onChanged.addListener((changes,area)=>{
+  if(area==='local' && changes.lastResult)el('result').textContent=changes.lastResult.newValue||'';
+  if(area==='session'&&(changes.authorizationHint||changes.authorizationContext))renderAuthorization();
+});
 chrome.permissions.onAdded.addListener(renderAuthorization);
 chrome.permissions.onRemoved.addListener(renderAuthorization);
 renderAuthorization();

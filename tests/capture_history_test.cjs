@@ -7,14 +7,18 @@ const item=(extra={})=>({id:1,startTime:new Date(now-1000).toISOString(),state:'
 function env(store={capture:true}, current=item(), options={}) {
   let sends=0, cancels=0, searches=0, pauses=0, resumes=0;
   const noop={addListener(){}};
+  const messages=[];let changed;
   const chrome={storage:{session:{async set(){}},local:{async get(keys){return Object.fromEntries((Array.isArray(keys)?keys:[keys]).map(k=>[k,store[k]]));},async set(value){Object.assign(store,value);}}},
-    downloads:{onCreated:noop,async search(){searches++;return current?[{...current}]:[];},async pause(){pauses++;current.paused=true;},async resume(){resumes++;current.paused=false;},async cancel(){if(options.failCancel)throw Error("cancel failed");cancels++;current.state="interrupted";}},
-    runtime:{onInstalled:noop,onMessage:noop,async sendNativeMessage(host,msg){sends++;if(options.failHost)throw Error('offline');return {accepted:true,task_id:1,status:options.status??2};}},
+    downloads:{onChanged:{addListener(fn){changed=fn}},onCreated:noop,async search(){searches++;return current?[{...current}]:[];},async pause(){pauses++;current.paused=true;
+      if(options.finishOnPause)Object.assign(current,{state:'complete',paused:false,filename:'C:/Downloads/tiny.pdf',fileSize:4});
+    },async resume(){resumes++;current.paused=false;
+      Object.assign(current,{state:'complete',filename:'C:/Downloads/example.pdf',fileSize:200,bytesReceived:200,totalBytes:200});},async cancel(){if(options.failCancel)throw Error("cancel failed");cancels++;current.state="interrupted";}},
+    runtime:{onInstalled:noop,onMessage:noop,async sendNativeMessage(host,msg){messages.push(msg);sends++;if(options.failHost)throw Error('offline');return {accepted:true,task_id:1,status:(msg.task_id ? options.sequence?.shift() : undefined)??options.status??2};}},
     contextMenus:{onClicked:noop,create(){}},action:{async setBadgeText(){},async setBadgeBackgroundColor(){}},
     permissions:{async contains(){if(options.completeDuringCookie && !current.paused)current.state='complete';return false;}}};
   const sandbox=vm.createContext({chrome,URL,Date:class extends Date{static now(){return now;}},setTimeout,navigator:{userAgent:'fixture'}});
   vm.runInContext(source,sandbox);
-  return {run:x=>sandbox.captureDownload(x),counts:()=>({sends,cancels,searches,pauses,resumes}),store};
+  return {messages,changed,run:x=>sandbox.captureDownload(x),counts:()=>({sends,cancels,searches,pauses,resumes}),store};
 }
 (async()=>{
  let passed=0;
@@ -37,6 +41,27 @@ function env(store={capture:true}, current=item(), options={}) {
  const second=env(e.store,item({id:2}));await second.run(item({id:2}));assert.equal(second.counts().sends,2);passed++;
  const failed=env({capture:true},item(),{failHost:true});await failed.run(item());await failed.run(item());assert.equal(failed.counts().sends,1);assert.equal(failed.counts().cancels,0);assert.equal(failed.counts().resumes,1);passed++;
  for(const status of [3,5]){const f=env({capture:true},item(),{status});await f.run(item());assert.equal(f.counts().cancels,0);assert.equal(f.counts().resumes,1);passed++;}
+ for(const end of [1,2,3,5]){const f=env({capture:true},item(),{sequence:[6,end]});await f.run(item());assert.equal(f.counts().cancels,end<=2?1:0);assert.equal(f.counts().resumes,end<=2?0:1);passed++;}
+ const tiny=env({capture:true},item({state:'complete',filename:'C:/Downloads/test.pdf',fileSize:10}));
+ const saved=item({state:'complete',filename:'C:/Downloads/done.pdf',fileSize:10});
+ const completedEvent={id:1,state:{current:'complete'}};
+ const instant=env({capture:true},saved);
+ await Promise.all([instant.changed(completedEvent),instant.run(saved)]);
+ assert.equal(instant.messages.length,1);assert.equal(instant.messages[0].browserState,'complete');passed++;
+ const generated={...saved,url:'blob:https://example.test/private-object-id'};
+ const blob=env({capture:true},generated);await blob.changed(completedEvent);
+ assert.equal(blob.messages[0].url,'https://example.test/#browser-generated');
+ assert.equal(blob.counts().pauses,0);assert.equal(blob.counts().cancels,0);passed++;
+ for(const extra of [{incognito:true},{danger:'dangerous'},{startTime:new Date(now-60000).toISOString()},{exists:false}]){
+   const ignored=env({capture:true},{...generated,...extra});await ignored.changed(completedEvent);
+   assert.equal(ignored.messages.length,0);passed++;
+ }
+ await tiny.run(item());assert.equal(tiny.messages[0].browserState,'complete');assert.equal(tiny.counts().pauses,0);passed++;
+ const late=env({capture:true},item(),{finishOnPause:true});await late.run(item());
+ assert.equal(late.messages[0].browserState,'complete');assert.equal(late.counts().cancels,0);passed++;
+ const protectedFile=env({capture:true},item(),{status:5});
+ await protectedFile.run(item());assert.equal(protectedFile.messages.at(-1).browserState,'complete');
+ assert.equal(protectedFile.messages.at(-1).task_id,1);assert.equal(protectedFile.messages.at(-1).received,200);passed++;
  const cancelFailure=env({capture:true},item(),{failCancel:true});await cancelFailure.run(item());assert.equal(cancelFailure.counts().resumes,1);passed++;
  console.log(`${passed} capture history/race/dedup/fallback checks passed`);
 })().catch(e=>{console.error(e);process.exitCode=1;});

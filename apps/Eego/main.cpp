@@ -130,6 +130,7 @@ public:
         for(int i=0;i<count;++i){
             int id,state;quint64 bytes,total;
             if(!(in>>id>>state>>bytes>>total>>std::quoted(url)>>std::quoted(path)>>std::quoted(expected)>>std::quoted(digest)>>std::quoted(error)))return {};
+            if(state==7 && !(in>>std::quoted(path)))return {};
             const auto target=QString::fromStdString(path);
             const auto name=names.value(QString::number(id),QFileInfo(target).fileName()).toString();
             result.append(QVariantMap{{"id",id},{"name",name},{"path",target},{"url",QString::fromStdString(url)},
@@ -161,14 +162,40 @@ public:
         if(settings->status()!=QSettings::NoError){emit problem(tr("保存设置失败"));return;}
         savePath=path;emit downloadPathChanged();
     }
+    int browserUpdate(QJsonObject message) {
+        auto url=message.value("url").toString();
+        if(!url.startsWith("https://")&&!url.startsWith("http://"))return 0;
+        auto id=message.value("task_id").toInt();
+        auto state=message.value("browserState").toString();
+        if(id<=0 && state!="complete")return 0;
+        auto path=QDir::fromNativeSeparators(message.value("path").toString());
+        if(state=="complete"){
+            QFileInfo file(path);
+            if(path.size()<4 || !path[0].isLetter() || path.mid(1,2)!=":/" ||
+               path.mid(2).contains(':') || !file.isFile() || file.isSymLink() ||
+               file.size()!=message.value("received").toInteger(-1))return 0;
+        }
+        auto response=transact({{"op","browserUpdate"},{"id",id},{"url",url},{"destination",savePath},
+            {"path",path},{"state",state},{"received",message.value("received")},{"total",message.value("total")}});
+        return response.value("ok").toBool()?response.value("id").toInt():0;
+    }
     int external(const QString &input, bool torrent, const QString &filename = {}) {
         if(!pendingExternal.isEmpty()||closing||!validDirectory(savePath))return 0;
         if(!torrent){
             auto existing=transact({{"op","list"}});
             if(!existing.value("ok").toBool())return 0;
-            for(const auto &v:existing.value("tasks").toArray())if(v.toObject().value("url").toString()==input)return v.toObject().value("id").toInt();
+            for(const auto &v:existing.value("tasks").toArray()){
+                auto task=v.toObject();
+                if(task.value("url").toString()!=input || task.value("status").toString()=="completed")continue;
+                int id=task.value("id").toInt();
+                if(task.value("status").toString()=="failed"){
+                    auto reply=transact({{"op","retry"},{"id",id},{"browserDownload",true}});
+                    if(!reply.value("ok").toBool())return 0;
+                }
+                return id;
+            }
         }
-        auto response=transact({{"op",torrent?"torrent":"create"},{torrent?"file":"url",input},{"destination",savePath},{"filename",filename}});
+        auto response=transact({{"op",torrent?"torrent":"create"},{torrent?"file":"url",input},{"destination",savePath},{"filename",filename},{"browserDownload",!torrent}});
         return response.value("ok").toBool()?response.value("id").toInt():0;
     }
     QJsonObject transact(QJsonObject request) {
@@ -192,7 +219,9 @@ public:
             if(state=="completed")return QFileInfo(t.value("path").toString()).isFile()?2:0;
             if(state=="failed")return t.value("error").toObject().value("code").toString()=="BROWSER_AUTHORIZATION_REQUIRED"?5:3;
             if(state=="paused")return 4;
-            return state=="downloading"||state=="queued"?1:0;
+            if(state=="queued" || state=="fetching" || state=="checking" ||
+               (state=="downloading" && t.value("bytes").toDouble()==0))return 6;
+            return state=="downloading"?1:0;
         }return 0;
     }
     Q_INVOKABLE void openTorrent(QString destination = {}) {
@@ -280,6 +309,7 @@ signals:
     void busyChanged();
     void updated(QVariantList tasks);
     void created(int id);
+    void browserCreated(int id);
     void problem(QString message);
 private:
     bool send(const QJsonObject &request) {
@@ -371,9 +401,15 @@ int main(int argc, char **argv) {
         if(d->dwData==0x48425440)return service.external(text,true);
         if(d->dwData!=0x48425437&&d->dwData!=0x48425439)return 0;
         QString filename;
-        if(d->dwData==0x48425439){auto o=QJsonDocument::fromJson(text.toUtf8()).object();if(o.contains("session"))return 0;filename=o.value("filename").toString();text=o.value("url").toString();}
+        QJsonObject message;
+        if(d->dwData==0x48425439){message=QJsonDocument::fromJson(text.toUtf8()).object();if(message.contains("session"))return 0;filename=message.value("filename").toString();text=message.value("url").toString();}
         try{text=QString::fromStdWString(browser_bridge::normalize(text.toStdWString()));}catch(...){return 0;}
-        return service.external(text,false,filename);
+        bool update=message.contains("browserState");
+        bool present=!update || !message.contains("task_id");
+        if(present && restoreWindow)restoreWindow();
+        int id=update?service.browserUpdate(message):service.external(text,false,filename);
+        if(id && present)emit service.browserCreated(id);
+        return id;
     };
     QNetworkProxyFactory::setUseSystemConfiguration(true);
     QNetworkAccessManager updateNetwork;

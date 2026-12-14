@@ -19,6 +19,8 @@ struct ServiceTask {
   bool recheck_required=false;
   std::string url,path,expected,digest,error,worker_error;
   bool browser_authorization_needed=false;
+  std::string browser_file;
+  ULONGLONG browser_update=0;
   uint64_t bytes=0,total=0;
   core::HttpControl control;
   std::thread worker;

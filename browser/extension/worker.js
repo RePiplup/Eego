@@ -75,14 +75,22 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
 // is accepted and its identity/status has been checked.
 const CAPTURE_MAX_AGE_MS = 15000;
 let captureAdmission = Promise.resolve();
+function generatedSource(item) {
+  const raw = item.finalUrl || item.url || '';
+  if (item.incognito || !/^blob:https?:\/\//.test(raw)) return '';
+  try {
+    const origin = new URL(raw).origin;
+    return /^https?:\/\//.test(origin) ? origin + '/#browser-generated' : '';
+  } catch (_) { return ''; }
+}
 function freshDownload(item, enabledSince = 0) {
   const started = Date.parse(item?.startTime);
   const now = Date.now();
   return Number.isSafeInteger(item?.id) && item.id >= 0 &&
-    item.state === 'in_progress' && !item.paused &&
+    ((item.state === 'in_progress' && !item.paused) || finishedFile(item)) &&
     Number.isFinite(started) && started >= enabledSince &&
     started <= now && now - started <= CAPTURE_MAX_AGE_MS &&
-    /^https?:\/\//.test(item.finalUrl || item.url) &&
+    (/^https?:\/\//.test(item.finalUrl || item.url) || !!generatedSource(item)) &&
     (!item.danger || item.danger === 'safe');
 }
 // Serialize only admission, not the completion polling. Persist the claim BEFORE
@@ -109,23 +117,77 @@ function claimDownload(item) {
   captureAdmission = pending.catch(() => {});
   return pending;
 }
+function finishedFile(item) {
+  return item.state === 'complete' && item.exists !== false && !!item.filename &&
+    !item.incognito && item.danger === 'safe' &&
+    (/^https?:\/\//.test(item.finalUrl || item.url) || !!generatedSource(item));
+}
+async function trackBrowserFile(item, query = {}) {
+  const url = item.finalUrl || item.url;
+  const source = generatedSource(item);
+  for (;;) {
+    const [file] = await chrome.downloads.search({id:item.id});
+    if (!file || file.startTime !== item.startTime || file.incognito ||
+        (file.finalUrl || file.url) !== url || file.danger !== 'safe') return;
+    const complete = finishedFile(file);
+    if (!complete && file.state !== 'in_progress' && file.state !== 'interrupted') return;
+    // Object URLs only exist in this browser. Never submit them to the HTTP
+    // engine or persist the opaque object identifier.
+    if (!query.task_id && !complete) {
+      if (file.state === 'interrupted' || file.paused) return;
+      await new Promise(resolve => setTimeout(resolve, 500));
+      continue;
+    }
+    if (!query.task_id && !(await chrome.storage.local.get('capture')).capture) return;
+    const reply = await chrome.runtime.sendNativeMessage(HOST, {
+      ...query, url:source || url, browserState:file.state, path:complete ? file.filename : '',
+      received:complete && file.fileSize >= 0 ? file.fileSize : Math.max(0,file.bytesReceived || 0),
+      total:Math.max(0,file.totalBytes || 0)
+    });
+    if (!reply?.accepted || (query.task_id && reply.task_id !== query.task_id))
+      throw new Error('鹅鹅未能登记浏览器下载，请检查扩展连接。');
+    if (complete) {
+        await report(`浏览器已保存「${file.filename.split(/[\\/]/).pop()}」，已同步到 HandmadeBT 的已完成列表。`,true);
+      return;
+    }
+    if (file.state === 'interrupted') return;
+    await new Promise(resolve => setTimeout(resolve, 2000));
+  }
+}
 async function captureDownload(item) {
   let pausedItem = null;
   let handedOff = false;
   try {
-    if ((item.finalUrl || item.url || '').startsWith('blob:')) {
+    if ((item.finalUrl || item.url || '').startsWith('blob:') && !generatedSource(item)) {
       const settings = await chrome.storage.local.get(['capture', 'captureSince']);
       const started = Date.parse(item.startTime);
       if (settings.capture && started >= settings.captureSince && Date.now() - started <= CAPTURE_MAX_AGE_MS)
-        await report('这个文件由网页在浏览器内生成，已交给浏览器保存。请在浏览器下载记录中查看。', true);
+        await report('网页生成的文件由浏览器保存，请在浏览器下载记录中查看。', true);
       return;
     }
     item = await claimDownload(item);
     if (!item) return;
-    await chrome.downloads.pause(item.id);
+    if (finishedFile(item) || generatedSource(item)) return await trackBrowserFile(item);
+    // A small response can already be buffered while Edge still reports
+    // in_progress. Let it finish saving instead of starting a second copy.
+    if (!item.incognito && item.totalBytes > 0 &&
+        (item.bytesReceived === item.totalBytes || item.totalBytes <= 32768))
+      return await trackBrowserFile(item);
+    try {
+      await chrome.downloads.pause(item.id);
+    } catch (error) {
+      const [file] = await chrome.downloads.search({id:item.id});
+      if (file?.startTime === item.startTime && finishedFile(file)) return await trackBrowserFile(file);
+      throw error;
+    }
     pausedItem = item;
     const settings = await chrome.storage.local.get(['capture','captureSince']);
     const [latest] = await chrome.downloads.search({id:item.id});
+    if (settings.capture && latest?.startTime === item.startTime && finishedFile(latest) &&
+        Date.parse(latest.startTime) >= (settings.captureSince || 0)) {
+      pausedItem = null;
+      return await trackBrowserFile(latest);
+    }
     if (!settings.capture || !latest || latest.startTime !== item.startTime ||
         !latest.paused || !freshDownload({...latest, paused:false}, settings.captureSince || 0))
       throw new Error('下载状态或接管设置已改变。');
@@ -135,15 +197,32 @@ async function captureDownload(item) {
     const result = await chrome.runtime.sendNativeMessage(HOST, request);
     if (!result?.accepted || !Number.isSafeInteger(result.task_id) || result.task_id <= 0)
       throw new Error('下载器未提供可核实的任务编号');
-    const state = await chrome.runtime.sendNativeMessage(HOST, {task_id:result.task_id,...(result.library?{library:result.library}:{})});
-    if (!state?.accepted || state.task_id !== result.task_id) throw new Error('无法核实下载状态');
-    if (state.status === 5) {
-      await maybeOfferAuthorization(context);
-      throw new Error('网站拒绝下载，请查看任务窗口或授权网站登录状态。');
+    const query = {task_id:result.task_id,...(result.library?{library:result.library}:{})};
+    let state;
+    for (;;) {
+      state = await chrome.runtime.sendNativeMessage(HOST, query);
+      if (!state?.accepted || state.task_id !== result.task_id) throw new Error('无法核实下载状态');
+      if (state.status !== 6) break;
+      const [pending] = await chrome.downloads.search({id:item.id});
+      if (!pending || pending.startTime !== item.startTime || pending.state !== 'in_progress' || !pending.paused)
+        throw new Error('浏览器下载状态已改变。');
+      await new Promise(resolve => setTimeout(resolve, 1000));
+    }
+    if (state.status === 3 || state.status === 5) {
+      const [original] = await chrome.downloads.search({id:item.id});
+      if (original?.startTime !== item.startTime) throw new Error('浏览器任务已改变。');
+      if (original.paused && original.state === 'in_progress') await chrome.downloads.resume(item.id);
+      pausedItem = null;
+      await report('已切换为浏览器传输，请在浏览器中控制暂停和继续。',true);
+      if (!item.incognito) await trackBrowserFile(latest, query);
+      return;
     }
     if (state.status !== 1 && state.status !== 2) throw new Error('HandmadeBT 未能开始下载，请查看任务窗口。');
     const [current] = await chrome.downloads.search({id:item.id});
-    if (!current || current.startTime !== item.startTime || current.state !== 'in_progress' || !current.paused)
+    if (current?.startTime === item.startTime && finishedFile(current) && state.status === 2)
+      return await report('HandmadeBT 和浏览器均已保存文件，请检查下载目录。',true);
+    if (!current || current.startTime !== item.startTime || current.state !== 'in_progress' || !current.paused ||
+        (current.danger && current.danger !== 'safe') || (current.finalUrl || current.url) !== url)
       throw new Error('浏览器下载状态已改变，未自动取消。');
     await chrome.downloads.cancel(item.id);
     handedOff = true;
@@ -168,6 +247,18 @@ chrome.downloads.onCreated.addListener(async item => {
   handoffs++;
   try { await captureDownload(item); }
   finally { handoffs--; }
+});
+// Some small files finish before the worker wakes up or before a filename
+// is available. Only consider the changed ID, never enumerate download history.
+chrome.downloads.onChanged?.addListener(async delta => {
+  if (delta.state?.current !== 'complete' && delta.danger?.current !== 'safe' &&
+      !delta.filename?.current) return;
+  if (!Number.isSafeInteger(delta.id)) return;
+  handoffs++;
+  try {
+    const [item] = await chrome.downloads.search({id:delta.id});
+    if (item && finishedFile(item) && freshDownload(item)) await captureDownload(item);
+  } finally { handoffs--; }
 });
 
 // The packager embeds the deployed fingerprint here and publishes its file list.

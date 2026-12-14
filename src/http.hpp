@@ -14,6 +14,7 @@ class FileStore;
 struct BrowserCookie {std::string name,value,path;bool secure=false;};
 struct BrowserSession {std::string url,referer,user_agent;std::vector<BrowserCookie> cookies;};
 struct HttpControl {
+  bool browser_download = false;
   mutable std::mutex file_progress_mutex;
   std::vector<int64_t> file_progress;
   bool file_progress_valid=false;

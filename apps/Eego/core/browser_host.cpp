@@ -34,7 +34,13 @@ int wmain(int argc,wchar_t **argv) {
     if(auto existing=FindWindowW(cls.c_str(),nullptr);existing&&!browser_bridge::qt_target(existing))throw std::runtime_error("another version owns the task library");
 #endif
     library=browser_bridge::utf8(cls);
-    if(json.get_child_optional("task_id")) {
+    if(json.get_child_optional("browserState")) {
+      browser_session::fields(json,{"url","task_id","library","browserState","path","received","total"});
+      if(json.get<std::string>("library",library)!=library)throw std::runtime_error("library changed");
+      auto url=browser_session::text(json,"url",8192);
+      task_id=unsigned(browser_bridge::handoff(browser_bridge::wide(url),browser_bridge::wide(bytes),cls));
+      accepted=task_id>0;
+    } else if(json.get_child_optional("task_id")) {
       browser_session::fields(json,{"task_id","library"});
       if(auto token=json.get_optional<std::string>("library");token && *token!=library)
         throw std::runtime_error("task library changed");

@@ -78,6 +78,7 @@ ApplicationWindow {
   return n.toFixed(i?1:0)+" "+u[i]
  }
  function status(t) {
+  if(t.confirmingBrowser)return qsTr("正在确认")
   if(t.status==="syncing")return qsTr("正在读取任务列表")
   if(downloadService.busyId===t.id)return qsTr("正在提交")
   if(t.status==="removing")return qsTr("正在停止并移除")
@@ -114,9 +115,43 @@ ApplicationWindow {
   const ids=next.map(t=>t.id);setSelection(selectedIds.filter(id=>ids.includes(id)),selectedId);if(!ids.includes(anchorId))anchorId=-1
  }
  ListModel{id:rows}
+ property int pendingBrowserTask: -1
+ // Keep the service's failure visible to the extension so it can resume Edge.
+ // Only the UI waits briefly for a transfer update on a fresh browser task.
+ property var browserChecks: ({})
+ function browserPresentation(tasks, checks, now){
+  const next={}
+  const visible=tasks.map(t=>{
+   if(!Object.prototype.hasOwnProperty.call(checks,t.id))return t
+   if(t.recovery?.state==="browser" || t.status==="completed" || t.status==="paused" ||
+      t.status==="removing" || (t.status==="downloading" && t.bytes>0))return t
+   if(t.status!=="failed"){next[t.id]=0;return t}
+   const deadline=checks[t.id] || now+5000
+   if(now>=deadline)return t
+   next[t.id]=deadline
+   return Object.assign({},t,{status:"fetching",confirmingBrowser:true,error:null,
+      capabilities:Object.assign({},t.capabilities,{retry:false}),
+      recovery:{message:qsTr("正在确认浏览器是否继续下载。")}})
+  })
+  return {tasks:visible,checks:next}
+ }
+ function revealBrowserTask(){
+  if(pendingBrowserTask<0)return
+  let index=visibleIds().indexOf(pendingBrowserTask)
+  if(index<0)return
+  setSelection([pendingBrowserTask],pendingBrowserTask)
+  anchorId=pendingBrowserTask
+  pendingBrowserTask=-1
+  list.positionViewAtIndex(index,ListView.Contain)
+ }
  Connections {
   target:downloadService
-  function onUpdated(tasks){win.receivedList=true;win.latest=tasks;win.reconcile()}
+  function onUpdated(tasks){
+   const view=win.browserPresentation(tasks,win.browserChecks,Date.now())
+   win.browserChecks=view.checks;win.receivedList=true;win.latest=view.tasks
+   win.reconcile();win.revealBrowserTask()
+  }
+  function onBrowserCreated(id){win.browserChecks[id]=0;win.category="all";search.clear();win.pendingBrowserTask=id;win.reconcile();win.revealBrowserTask()}
   function onProblem(message){win.submitting=false;win.errorText=message}
   function onCreated(id){win.submitting=false;composer.close();entry.clear();win.category="all";search.clear();win.setSelection([id],id);win.anchorId=id}
  }
@@ -312,7 +347,7 @@ ApplicationWindow {
         ColumnLayout{
          Layout.preferredWidth:88;spacing:4
          Label{text:win.status(row.task);color:row.task.status==="failed"?"#a63f45":row.task.status==="completed"?"#2b7e65":row.task.status==="downloading"?win.blue:win.ink;font.pixelSize:12}
-         Label{text:row.task.status==="downloading"?win.sizeText(row.task.speed)+"/s":row.task.status==="queued"?qsTr("等待核心调度"):row.task.status==="completed"?qsTr("文件已保存"):"—";font.pixelSize:11;color:win.muted}
+         Label{text:row.task.recovery?.state==="browser"?qsTr("浏览器传输"):row.task.status==="downloading"?win.sizeText(row.task.speed)+"/s":row.task.status==="queued"?qsTr("等待核心调度"):row.task.status==="completed"?qsTr("文件已保存"):"—";font.pixelSize:11;color:win.muted}
         }
         RowLayout{
          Layout.minimumWidth:win.actionColumnWidth;Layout.maximumWidth:win.actionColumnWidth;spacing:4
