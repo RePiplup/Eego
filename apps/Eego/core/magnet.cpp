@@ -165,8 +165,9 @@ std::vector<bool> selection(fs::path const&root,lt::torrent_info const&ti) {
 std::vector<MagnetFile> magnet_files(std::string const&directory,fs::path state) {
   auto destination=fs::absolute(fs::u8path(directory)).lexically_normal();
   auto root=state.empty()?destination:state;
-  if(root!=destination && fs::exists(root/L"files.record")){
-    std::istringstream in(load_record(root/L"files.record"));
+  auto manifest=fs::exists(root/L"files.record")?root/L"files.record":root/L"repair.record";
+  if(root!=destination && fs::exists(manifest)){
+    std::istringstream in(load_record(manifest));
     std::string magic;size_t count;
     if(!(in>>magic>>count)||magic!="BTFILES1"||count>100000)throw std::runtime_error("invalid completion manifest");
     std::vector<MagnetFile> out;
@@ -262,6 +263,27 @@ int magnet_download(std::string const&uri,std::string const&directory,HttpContro
   }
   if(ti->info_hashes()!=parsed.info_hashes)throw std::runtime_error("Magnet metadata hash mismatch");
   validate_bt_files(ti->files());
+  if(fs::exists(root/L"repair.record")){
+    // v0.10.10 discarded metadata. Match the saved selection by path AND length
+    // against the original info hash before enabling any torrent writes.
+    auto wanted=magnet_files(directory,state);
+    std::map<std::string,uint64_t> expected;
+    for(auto const& f:wanted)expected.emplace(f.path,f.size);
+    std::ostringstream selectionData;
+    selectionData<<"BTSELECT1 "<<ti->info_hashes().v1<<' '<<ti->num_files()<<'\n';
+    for(auto i:ti->files().file_range()){
+      auto it=expected.find(ti->files().file_path(i));
+      bool use=it!=expected.end();
+      if(use){
+        if(ti->files().pad_file_at(i)||it->second!=uint64_t(ti->files().file_size(i)))
+          throw std::runtime_error("原文件与种子大小不一致，已停止补全");
+        expected.erase(it);
+      }
+      selectionData<<int(use)<<' ';
+    }
+    if(!expected.empty())throw std::runtime_error("种子文件与原清单不一致");
+    save_record(root/L"selection.record",selectionData.str());
+  }
   if(choose_files&&!fs::exists(root/L"selection.record")&&!fs::exists(destination/L"files")){c.total=ti->total_size();return 4;}
   auto chosen=selection(root,*ti);
   uint64_t wanted=0;for(auto i:ti->files().file_range())if(chosen[int(i)]&&!ti->files().pad_file_at(i))wanted+=ti->files().file_size(i);
@@ -299,7 +321,11 @@ int magnet_download(std::string const&uri,std::string const&directory,HttpContro
         c.file_progress_valid=st.state!=lt::torrent_status::checking_files&&st.state!=lt::torrent_status::checking_resume_data;
         if(c.file_progress_valid)c.file_progress=h.file_progress(lt::torrent_handle::piece_granularity);
       }
-      if(st.is_finished&&st.state!=lt::torrent_status::checking_files&&st.state!=lt::torrent_status::checking_resume_data){finished=true;h.pause();break;}
+      if(!pausing&&st.is_finished&&st.state!=lt::torrent_status::checking_files&&st.state!=lt::torrent_status::checking_resume_data){
+        // Wait for torrent_paused_alert before tearing down the network and
+        // its async disk callbacks, just as for a user-requested pause.
+        finished=true;pausing=true;pause_deadline=std::chrono::steady_clock::now()+std::chrono::seconds(30);h.pause();
+      }
       auto now=std::chrono::steady_clock::now();
       if(c.pause&&!pausing){h.pause();pausing=true;pause_deadline=now+std::chrono::seconds(30);}
       if(!pausing&&now>=stats){

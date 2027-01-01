@@ -9,6 +9,7 @@
 #include "library_continuity.hpp"
 #include "core/qt_library.hpp"
 #include <QFileDialog>
+#include <QFileSystemWatcher>
 #include <QSettings>
 #include <QTemporaryFile>
 #include <QCommandLineParser>
@@ -58,6 +59,13 @@ public:
         settings.reset(new QSettings(QDir(library).filePath("preferences.ini"), QSettings::IniFormat));
         if(!settings->contains("downloadPath"))QDir().mkpath(savePath);
         savePath=settings->value("downloadPath",savePath).toString();
+        directoryDebounce.setSingleShot(true);
+        connect(&directories,&QFileSystemWatcher::directoryChanged,this,[this]{
+            if(!directoryDebounce.isActive())directoryDebounce.start(250);
+        });
+        connect(&directoryDebounce,&QTimer::timeout,this,[this]{
+            if(!closing)send({{"op","refresh"},{"requestId","watch"}});
+        });
         connect(&host, &QProcess::stateChanged, this, [this] { emit availableChanged(); });
         host.setProgram(QCoreApplication::applicationDirPath() + "/core/task_service_host_r3.exe");
         host.setArguments({"--data-dir", library});
@@ -82,7 +90,24 @@ public:
                     if (id == "action") { actionPending = false; pendingId = -1; emit busyChanged(); }
                     emit problem(response.value("error").toObject().value("message").toString());
                 } else if (id == "list" || id == "afterAction") {
-                    lastTasks=response.value("tasks").toArray();emit updated(lastTasks.toVariantList());
+                    lastTasks=response.value("tasks").toArray();
+                    QSet<QString> paths;
+                    for(const auto& value:lastTasks){
+                        auto task=value.toObject();
+                        if(task.value("status")!="completed"||paths.size()>=128)continue;
+                        paths.insert(QFileInfo(task.value("path").toString()).absolutePath());
+                        for(const auto& entry:task.value("files").toArray()){
+                            if(paths.size()>=128)break;
+                            auto file=entry.toObject().value("diskPath").toString();
+                            if(!file.isEmpty())paths.insert(QFileInfo(file).absolutePath());
+                        }
+                    }
+                    if(paths!=watched){
+                        for(const auto& path:watched-paths)directories.removePath(path);
+                        for(const auto& path:paths-watched)directories.addPath(path);
+                        watched=paths;
+                    }
+                    emit updated(lastTasks.toVariantList());
                 } else if (id == "create") {
                     emit created(response.value("id").toInt());
                 }
@@ -284,8 +309,16 @@ public:
         }
         send({{"op","create"},{"requestId","create"},{"url",links},{"destination",destination}});
     }
+    Q_INVOKABLE void locate(int id,bool folder) {
+        if(actionPending||closing)return;
+        auto path=folder?QFileDialog::getExistingDirectory(nullptr,tr("选择原文件夹")):
+                         QFileDialog::getOpenFileName(nullptr,tr("选择原文件"));
+        if(path.isEmpty()||closing)return;
+        actionPending=send({{"op","locate"},{"requestId","action"},{"id",id},{"path",QDir::toNativeSeparators(path)}});
+        pendingId=actionPending?id:-1;emit busyChanged();
+    }
     Q_INVOKABLE void action(const QString &op, int id) {
-        if (!actionPending && !closing && (op == "pause" || op == "resume" || op == "retry")) {
+        if (!actionPending && !closing && (op == "pause" || op == "resume" || op == "retry" || op=="verify" || op=="repair")) {
             actionPending = send({{"op",op},{"requestId","action"},{"id",id}});
             pendingId = actionPending ? id : -1;
             emit busyChanged();
@@ -304,7 +337,7 @@ public:
     Q_INVOKABLE void openPath(int id, bool folder, int fileIndex=-1) {
         for(const auto &v:lastTasks){auto t=v.toObject();if(t.value("id").toInt()!=id)continue;
             QString path=t.value("path").toString();bool magnet=t.value("url").toString().startsWith("magnet:?");
-            if(!folder&&t.value("status").toString()!="completed"){emit problem(tr("只能打开已完成的文件"));return;}
+            if(!folder&&(t.value("status").toString()!="completed"||t.value("fileState").toString()!="available")){emit problem(tr("只能打开已完成的文件"));return;}
             if(magnet){
                 if(folder&&(fileIndex<0||t.value("status").toString()!="completed")){if(QFileInfo(path).isFile())path=QFileInfo(path).absolutePath();}
                 else {QString file;for(auto f:t.value("files").toArray()){auto o=f.toObject();if(o.value("index").toInt()==fileIndex&&o.value("selected").toBool())file=o.value("diskPath").toString();}
@@ -353,7 +386,9 @@ private:
     std::unique_ptr<QSettings> settings;
     QJsonArray lastTasks;QString pendingExternal;quint64 externalSerial=0;QJsonObject externalResponse;
     QProcess host;
-    QTimer poll;
+    QTimer poll, directoryDebounce;
+    QFileSystemWatcher directories;
+    QSet<QString> watched;
     QByteArray diagnostics;
     QString savePath;
     int pendingId = -1;

@@ -1,4 +1,5 @@
 #include "task_service.hpp"
+#include "local_files.hpp"
 #include "qt_library.hpp"
 #include "browser_bridge.hpp"
 #include <boost/property_tree/ptree.hpp>
@@ -69,7 +70,7 @@ std::string number(std::optional<uint64_t> const&v){return v?std::to_string(*v):
 char const* json_bool(bool b){return b?"true":"false";}
 std::string files_json(std::vector<core::FileSnapshot> const&files){std::ostringstream o;o<<'[';bool first=true;for(auto const&f:files){if(!first)o<<',';first=false;o<<"{\"index\":"<<f.index<<",\"name\":"<<quote(f.name)<<",\"path\":"<<quote(f.path)<<",\"diskPath\":"<<quote(f.diskPath)<<",\"size\":"<<number(f.size)<<",\"completed\":"<<number(f.completed)<<",\"selected\":"<<json_bool(f.selected)<<'}';}o<<']';return o.str();}
 std::string snapshot(core::TaskSnapshot const&t){
- std::ostringstream o;o<<"{\"id\":"<<t.id<<",\"name\":"<<quote(t.name)<<",\"url\":"<<quote(t.url)<<",\"path\":"<<quote(t.path)<<",\"status\":"<<quote(t.status)<<",\"phase\":"<<t.phase<<",\"bytes\":"<<t.bytes<<",\"total\":"<<number(t.total)<<",\"speed\":"<<std::fixed<<std::setprecision(2)<<t.speed<<",\"error\":";
+ std::ostringstream o;o<<"{\"fileState\":"<<quote(t.fileState)<<",\"localMessage\":"<<quote(t.localMessage)<<",\"relocated\":"<<json_bool(t.relocated)<<",\"id\":"<<t.id<<",\"name\":"<<quote(t.name)<<",\"url\":"<<quote(t.url)<<",\"path\":"<<quote(t.path)<<",\"status\":"<<quote(t.status)<<",\"phase\":"<<t.phase<<",\"bytes\":"<<t.bytes<<",\"total\":"<<number(t.total)<<",\"speed\":"<<std::fixed<<std::setprecision(2)<<t.speed<<",\"error\":";
   if(!t.errorCode.empty())o<<"{\"code\":"<<quote(t.errorCode)<<",\"message\":"<<quote(t.errorMessage)<<",\"retryable\":"<<json_bool(t.retryable)<<'}';else o<<"null";
  o<<",\"files\":"<<files_json(t.files)<<",\"capabilities\":{\"pause\":"<<json_bool(t.pause)<<",\"resume\":"<<json_bool(t.resume)<<",\"retry\":"<<json_bool(t.retry)<<",\"remove\":"<<json_bool(t.remove)<<",\"selectFiles\":"<<json_bool(t.selectFiles)<<"},\"bt\":{\"dhtNodes\":"<<t.dhtNodes<<",\"peers\":"<<t.peers<<",\"candidates\":"<<t.candidates<<",\"trackerErrors\":"<<t.trackerErrors<<"},\"digest\":"<<(t.digest.empty()?"null":quote(t.digest))<<",\"progressSource\":\"task-service-exact\",\"mode\":\"real\",\"pauseRequested\":"<<json_bool(t.pauseRequested);
  o<<",\"recovery\":{\"state\":"<<quote(t.recovery.state)<<",\"message\":"<<quote(t.recovery.message)<<",\"canResume\":"<<json_bool(t.recovery.canResume)<<",\"canRetry\":"<<json_bool(t.recovery.canRetry)<<"}}";return o.str();
@@ -103,10 +104,10 @@ int wmain(int argc,wchar_t**argv){
     if(n && n < 32768) fs::copy_file(fs::path(module).parent_path()/L"secure-dns-hosts.txt",dns,fs::copy_options::skip_existing,dnsError);
   }
   SetEnvironmentVariableW(L"EEGO_LIBRARY_DNS",dns.c_str());
-  service.instance_lock=std::make_unique<core::TaskLock>(service.data_dir/L"ui.lock");service.load_tasks();
+  service.instance_lock=std::make_unique<core::TaskLock>(service.data_dir/L"ui.lock");service.load_tasks();core::LocalFiles local;
   auto input=GetStdHandle(STD_INPUT_HANDLE);std::string buffer;bool quitting=false;
   while(!quitting){
-   service.poll();
+   service.poll();local.tick(service);
    try {service.remove_stopped([](auto const& plan){managed::recycle(plan,nullptr);});}
    catch(std::exception const&e){protocol<<"{\"requestId\":\"remove-error\",\"ok\":false,\"error\":{\"message\":"<<quote(e.what())<<"}}"<<std::endl;}
    service.start_next();
@@ -123,6 +124,15 @@ int wmain(int argc,wchar_t**argv){
     try{
      boost::property_tree::ptree req;std::istringstream in(line);boost::property_tree::read_json(in,req);requestId=req.get<std::string>("requestId","");op=req.get<std::string>("op");std::ostringstream result;
      if(op=="list"){service.sample();service.publish_changes(true);result<<"\"maxActiveTasks\":"<<service.max_active_tasks()<<",\"settingsError\":"<<quote(service.settings_error())<<",\"schemaVersion\":3,\"instanceId\":"<<quote(service.instance_id())<<",\"latestSeq\":"<<service.latest_seq()<<",\"tasks\":[";bool first=true;for(auto const&t:service.snapshots()){if(!first)result<<',';first=false;result<<snapshot(t);}result<<']';}
+     else if(op=="refresh"||op=="verify"||op=="locate"||op=="repair"){
+      if(op=="refresh")local.refresh();
+      else {
+        auto& t=service.find(req.get<int>("id"));
+        if(op=="repair")service.repair(t.id);
+        else local.request(t,op=="locate"?req.get<std::string>("path"):"");
+      }
+      result<<"\"accepted\":true";
+     }
      else if(op=="settings") {
       auto value=req.get<std::string>("maxActiveTasks");
       if(req.count("maxActiveTasks")!=1||!concurrency_number(line)||value.size()!=1)throw std::runtime_error("maxActiveTasks must be an integer from 1 to 8");
@@ -217,14 +227,15 @@ int wmain(int argc,wchar_t**argv){
      }
      else if(op=="batch") {
       auto action=req.get<std::string>("action");
-      if(action!="remove"&&action!="pause"&&action!="resume"&&action!="retry")throw std::runtime_error("invalid batch action");
+      if(action!="clearMissing"&&action!="remove"&&action!="pause"&&action!="resume"&&action!="retry")throw std::runtime_error("invalid batch action");
       std::set<int> ids;for(auto const&v:req.get_child("ids"))ids.insert(v.second.get_value<int>());
       if(ids.empty()||ids.size()>10000)throw std::runtime_error("invalid task selection");
       // Resolve every ID before changing state. A stale request cannot target a different row.
       for(int id:ids)service.find(id);
       int accepted=0;
       for(int id:ids){auto s=service.snapshot(service.find(id));
-       if(action=="remove"&&s.remove){service.request_remove(id,req.get<bool>("deleteFiles",false));++accepted;}
+       if(action=="clearMissing"&&s.remove&&core::LocalFiles::all_missing(service,service.find(id))){service.request_remove(id,false);++accepted;}
+       else if(action=="remove"&&s.remove){service.request_remove(id,req.get<bool>("deleteFiles",false));++accepted;}
        else if((action=="pause"&&s.pause)||(action=="resume"&&s.resume)||(action=="retry"&&s.retry)){service.action(id,action);++accepted;}
       }
       result<<"\"accepted\":"<<accepted;

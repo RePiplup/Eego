@@ -30,6 +30,10 @@ ApplicationWindow {
  function selectAll(){setSelection(visibleIds(),selectedId);if(anchorId<0)anchorId=selectedId}
  function eligible(op){return latest.some(t=>selectedIds.includes(t.id)&&t.capabilities[op])}
  function batch(op){if(canOperate){errorText="";downloadService.batch(op,selectedIds)}}
+ function askClear(){
+  removeTargets=latest.filter(t=>t.fileState==="missing").map(t=>({id:t.id,path:t.path}))
+  clearDialog.open()
+ }
  function askRemove(){if(!canOperate||!eligible("remove"))return;removeTargets=latest.filter(t=>selectedIds.includes(t.id)&&t.capabilities.remove).map(t=>({id:t.id,name:t.name,path:t.path}));removeDialog.open();cancelRemove.forceActiveFocus()}
  function context(id,x,y){if(id<0)setSelection([],-1);else if(!selectedIds.includes(id))pick(id,0);list.forceActiveFocus();taskMenu.popup(x,y)}
  function showFiles(t){
@@ -77,7 +81,13 @@ ApplicationWindow {
   while(n>=1024&&i<4){n/=1024;++i}
   return n.toFixed(i?1:0)+" "+u[i]
  }
+ function fileHint(t){
+  return t.localMessage||({missing:qsTr("文件已移走或删除，可重新定位或重新下载"),changed:qsTr("内容与下载时不一致，原文件已保留"),partial:qsTr("部分文件缺失，补全时将校验已有数据"),offline:qsTr("请检查存储设备连接和读取权限"),checking:qsTr("正在核对本地文件")})[t.fileState]||""
+ }
+ function localIssue(t){return !!t&&t.status==="completed"&&!!t.fileState&&t.fileState!=="available"}
+ function locateFile(t){downloadService.locate(t.id,t.url.startsWith("magnet:?")&&t.files.filter(f=>f.selected).length>1)}
  function status(t) {
+  if(localIssue(t))return ({missing:qsTr("文件不存在"),changed:qsTr("文件已更改"),partial:qsTr("文件不完整"),offline:qsTr("存储不可用"),checking:qsTr("正在校验")})[t.fileState]
   if(t.confirmingBrowser)return qsTr("正在确认")
   if(t.status==="syncing")return qsTr("正在读取任务列表")
   if(downloadService.busyId===t.id)return qsTr("正在提交")
@@ -86,16 +96,26 @@ ApplicationWindow {
   return ({completed:qsTr("已完成"),paused:qsTr("已暂停"),failed:qsTr("下载失败"),queued:qsTr("等待中"),downloading:qsTr("下载中"),fetching:t.phase===2?qsTr("校验中"):t.phase===5?qsTr("获取清单"):t.phase===6?qsTr("等待节点"):qsTr("连接中"),choosing:qsTr("待选文件")})[t.status]||t.status
  }
  function group(t,n) {
-  return n==="all"||n==="active"&&["downloading","fetching","queued","choosing"].includes(t.status)||n==="paused"&&t.status==="paused"||n==="completed"&&t.status==="completed"||n==="issues"&&t.status==="failed"
+  return n==="all"||n==="active"&&["downloading","fetching","queued","choosing"].includes(t.status)||n==="paused"&&t.status==="paused"||n==="completed"&&t.status==="completed"||n==="issues"&&(t.status==="failed"||localIssue(t))
  }
  function actionName(t) {
   if(downloadService.busyId===t.id||t.pauseRequested)return qsTr("提交中")
+  if(localIssue(t)){
+   if(t.fileState==="offline")return qsTr("重新检测")
+   if(t.fileState==="checking"||t.fileState==="changed"||t.relocated)return qsTr("详情")
+   return t.url.startsWith("magnet:?")?qsTr("补全"):qsTr("重新下载")
+  }
   if(t.capabilities.selectFiles)return qsTr("选择文件")
   return t.capabilities.pause?qsTr("暂停"):t.capabilities.resume?qsTr("继续"):t.capabilities.retry?qsTr("重试"):qsTr("详情")
  }
  function act(t) {
   setSelection([t.id],t.id);anchorId=t.id;errorText=""
-  if(t.capabilities.selectFiles){showFiles(t)}
+  if(localIssue(t)){
+   if(t.fileState==="offline")downloadService.action("verify",t.id)
+   else if(t.relocated||["checking","changed"].includes(t.fileState))detail.open()
+   else downloadService.action("repair",t.id)
+  }
+  else if(t.capabilities.selectFiles){showFiles(t)}
   else if(t.capabilities.pause)downloadService.action("pause",t.id)
   else if(t.capabilities.resume)downloadService.action("resume",t.id)
   else if(t.capabilities.retry)downloadService.action("retry",t.id)
@@ -261,6 +281,7 @@ ApplicationWindow {
       Action{text:qsTr("暂停");enabled:win.canOperate&&win.eligible("pause");onClicked:win.batch("pause")}
       Action{text:qsTr("恢复");enabled:win.canOperate&&win.eligible("resume");onClicked:win.batch("resume")}
       Action{text:qsTr("重试");enabled:win.canOperate&&win.eligible("retry");onClicked:win.batch("retry")}
+      Action{text:qsTr("清理缺失…");visible:!win.narrow&&win.latest.some(t=>t.fileState==="missing");enabled:win.canOperate;onClicked:win.askClear()}
       Action{text:qsTr("移除…");enabled:win.canOperate&&win.eligible("remove");onClicked:win.askRemove()}
      }
      ListView {
@@ -322,11 +343,12 @@ ApplicationWindow {
          Layout.fillWidth:true;Layout.minimumWidth:0;spacing:6
          Label{text:row.fileName;Layout.fillWidth:true;elide:Text.ElideMiddle;color:win.ink;font.pixelSize:13;font.weight:Font.Medium;ToolTip.visible:row.hovered;ToolTip.text:row.fileName}
          Label{
-          text:win.sizeText(row.task.bytes)+(row.task.total===null?qsTr(" / 大小未知"):" / "+win.sizeText(row.task.total)+(row.task.total>0?"   "+(100*row.task.bytes/row.task.total).toFixed(1)+"%":""))+(row.task.error?" · "+row.task.error.message:"")
+          text:win.localIssue(row.task)?win.fileHint(row.task):win.sizeText(row.task.bytes)+(row.task.total===null?qsTr(" / 大小未知"):" / "+win.sizeText(row.task.total)+(row.task.total>0?"   "+(100*row.task.bytes/row.task.total).toFixed(1)+"%":""))+(row.task.error?" · "+row.task.error.message:"")
           Layout.fillWidth:true;elide:Text.ElideRight;color:row.task.error?"#a63f45":win.muted;font.pixelSize:11
          }
          ProgressBar{
           Layout.fillWidth:true;Layout.preferredHeight:4
+          visible:!win.localIssue(row.task)
           from:0;to:Math.max(1,row.task.total||1);value:row.task.bytes
           indeterminate:row.task.total===null&&["downloading","fetching"].includes(row.task.status)
           background:Rectangle{color:"#e5ebf4";radius:2}
@@ -346,13 +368,13 @@ ApplicationWindow {
         }
         ColumnLayout{
          Layout.preferredWidth:88;spacing:4
-         Label{text:win.status(row.task);color:row.task.status==="failed"?"#a63f45":row.task.status==="completed"?"#2b7e65":row.task.status==="downloading"?win.blue:win.ink;font.pixelSize:12}
-         Label{text:row.task.recovery?.state==="browser"?qsTr("浏览器传输"):row.task.status==="downloading"?win.sizeText(row.task.speed)+"/s":row.task.status==="fetching"&&[5,6].includes(row.task.phase)?("DHT "+(row.task.bt?.dhtNodes||0)+" · "+(row.task.bt?.peers||0)+qsTr(" 对端")):row.task.status==="queued"?qsTr("等待核心调度"):row.task.status==="completed"?qsTr("文件已保存"):"—";font.pixelSize:11;color:win.muted}
+         Label{text:win.status(row.task);color:win.localIssue(row.task)?"#a25819":row.task.status==="failed"?"#a63f45":row.task.status==="completed"?"#2b7e65":row.task.status==="downloading"?win.blue:win.ink;font.pixelSize:12}
+         Label{text:win.localIssue(row.task)?qsTr("保留记录"):row.task.recovery?.state==="browser"?qsTr("浏览器传输"):row.task.status==="downloading"?win.sizeText(row.task.speed)+"/s":row.task.status==="fetching"&&[5,6].includes(row.task.phase)?("DHT "+(row.task.bt?.dhtNodes||0)+" · "+(row.task.bt?.peers||0)+qsTr(" 对端")):row.task.status==="queued"?qsTr("等待核心调度"):row.task.status==="completed"?qsTr("文件已保存"):"—";font.pixelSize:11;color:win.muted}
         }
         RowLayout{
          Layout.minimumWidth:win.actionColumnWidth;Layout.maximumWidth:win.actionColumnWidth;spacing:4
-         Action{text:qsTr("打开文件");visible:win.category==="completed";enabled:win.canOperate;Layout.fillWidth:true;Accessible.name:text+" "+row.fileName;onClicked:win.openTask(row.task,false)}
-         Action{text:qsTr("所在目录");visible:win.category==="completed";enabled:win.canOperate;Layout.fillWidth:true;Accessible.name:text+" "+row.fileName;onClicked:win.openTask(row.task,true)}
+         Action{text:qsTr("打开文件");visible:win.category==="completed"&&!win.localIssue(row.task);enabled:win.canOperate;Layout.fillWidth:true;Accessible.name:text+" "+row.fileName;onClicked:win.openTask(row.task,false)}
+         Action{text:qsTr("所在目录");visible:win.category==="completed"&&!win.localIssue(row.task);enabled:win.canOperate;Layout.fillWidth:true;Accessible.name:text+" "+row.fileName;onClicked:win.openTask(row.task,true)}
          Action{
           Layout.fillWidth:true;text:win.actionName(row.task)
           enabled:win.canOperate&&!row.task.pauseRequested&&row.task.status!=="removing"
@@ -375,13 +397,15 @@ ApplicationWindow {
       RowLayout{
        Layout.fillWidth:true
        Label{text:win.selected?.name||"";Layout.fillWidth:true;elide:Text.ElideMiddle;font.bold:true;font.pixelSize:12;color:win.ink}
+       Action{text:qsTr("重新校验");visible:win.selected?.status==="completed";enabled:win.canOperate;onClicked:downloadService.action("verify",win.selected.id)}
+       Action{text:qsTr("重新定位…");visible:win.selected?.status==="completed"&&!win.narrow;enabled:win.canOperate;onClicked:win.locateFile(win.selected)}
        Action{text:qsTr("完整详情");onClicked:detail.open()}
        ToolButton{Accessible.name:qsTr("关闭任务详情");implicitWidth:28;implicitHeight:28;contentItem:Glyph{name:"close"} onClicked:win.setSelection([],-1)}
       }
       GridLayout{
        columns:2;Layout.fillWidth:true;columnSpacing:12;rowSpacing:6
        Label{text:qsTr("状态");font.pixelSize:11;color:win.muted}
-       Label{text:win.selected?win.status(win.selected)+(win.selected.error?" · "+win.selected.error.message:""):"";Layout.fillWidth:true;elide:Text.ElideRight;font.pixelSize:11;color:win.ink}
+       Label{text:win.selected?win.status(win.selected)+(win.selected.localMessage?" · "+win.selected.localMessage:"")+(win.selected.error?" · "+win.selected.error.message:""):"";Layout.fillWidth:true;elide:Text.ElideRight;font.pixelSize:11;color:win.ink}
        Label{text:qsTr("来源");font.pixelSize:11;color:win.muted}
        Label{text:win.selected?.url||"";Layout.fillWidth:true;elide:Text.ElideMiddle;font.pixelSize:11;color:win.ink}
        Label{text:qsTr("保存至");font.pixelSize:11;color:win.muted}
@@ -436,15 +460,20 @@ ApplicationWindow {
     Accessible.name:qsTr("完整任务信息");readOnly:true;selectByMouse:true;wrapMode:TextEdit.WrapAnywhere;color:win.ink
     text:{
      const t=win.selected;if(!t)return ""
-     return t.name+"\n"+win.status(t)+(t.url.startsWith("magnet:")?("\nDHT "+t.bt.dhtNodes+qsTr(" 节点，已连接 ")+t.bt.peers+qsTr(" 个对端，候选 ")+t.bt.candidates+qsTr("，Tracker 错误 ")+t.bt.trackerErrors):"")+qsTr("\n\n已接收 ")+win.sizeText(t.bytes)+" / "+win.sizeText(t.total)+qsTr("\n\n保存至\n")+t.path+qsTr("\n\n来源\n")+t.url+(t.error?qsTr("\n\n错误原因\n")+t.error.message:"")+(t.recovery?.message?qsTr("\n\n恢复说明\n")+t.recovery.message:"")+(t.digest?"\n\nSHA-256\n"+t.digest:"")
+     return t.name+"\n"+win.status(t)+(win.fileHint(t)?"\n"+win.fileHint(t):"")+(t.url.startsWith("magnet:")?("\nDHT "+t.bt.dhtNodes+qsTr(" 节点，已连接 ")+t.bt.peers+qsTr(" 个对端，候选 ")+t.bt.candidates+qsTr("，Tracker 错误 ")+t.bt.trackerErrors):"")+qsTr("\n\n已接收 ")+win.sizeText(t.bytes)+" / "+win.sizeText(t.total)+qsTr("\n\n保存至\n")+t.path+qsTr("\n\n来源\n")+t.url+(t.error?qsTr("\n\n错误原因\n")+t.error.message:"")+(t.recovery?.message?qsTr("\n\n恢复说明\n")+t.recovery.message:"")+(t.digest?"\n\nSHA-256\n"+t.digest:"")
     }
    }
   }
   footer:ColumnLayout{
-   Label{text:qsTr("仅可打开已完成的文件。");font.pixelSize:11;color:win.muted;Layout.margins:12}
+   RowLayout{
+    Layout.margins:12;visible:win.selected?.status==="completed"
+    Action{text:qsTr("重新校验");enabled:win.canOperate;onClicked:downloadService.action("verify",win.selected.id)}
+    Action{text:qsTr("重新定位…");enabled:win.canOperate;onClicked:win.locateFile(win.selected)}
+    Action{text:qsTr("另存新任务");enabled:win.canOperate;onClicked:{downloadService.create(win.selected.url);detail.close()}}
+   }
    RowLayout{
     Layout.alignment:Qt.AlignRight;Layout.rightMargin:18;Layout.bottomMargin:16
-    Action{text:qsTr("打开文件");enabled:!!win.selected&&win.selected.status==="completed";onClicked:win.openTask(win.selected,false)}
+    Action{text:qsTr("打开文件");enabled:!!win.selected&&win.selected.status==="completed"&&!win.localIssue(win.selected);onClicked:win.openTask(win.selected,false)}
     Action{text:qsTr("所在目录");enabled:!!win.selected;onClicked:win.openTask(win.selected,true)}
     Action{text:qsTr("关闭");onClicked:detail.close()}
    }
@@ -524,13 +553,28 @@ ApplicationWindow {
   TaskMenuItem{text:qsTr("恢复");enabled:win.canOperate&&win.eligible("resume");onTriggered:win.batch("resume")}
   TaskMenuItem{text:qsTr("重试");enabled:win.canOperate&&win.eligible("retry");onTriggered:win.batch("retry")}
   MenuSeparator{}
+  TaskMenuItem{text:qsTr("重新校验");enabled:win.canOperate&&win.selectedIds.length===1&&win.selected?.status==="completed";onTriggered:downloadService.action("verify",win.selected.id)}
+  TaskMenuItem{text:qsTr("重新定位…");enabled:win.canOperate&&win.selectedIds.length===1&&win.selected?.status==="completed";onTriggered:win.locateFile(win.selected)}
+  TaskMenuItem{text:qsTr("清理缺失记录…");enabled:win.canOperate&&win.latest.some(t=>t.fileState==="missing");onTriggered:win.askClear()}
   TaskMenuItem{text:qsTr("移除…");enabled:win.canOperate&&win.eligible("remove");onTriggered:win.askRemove()}
-  TaskMenuItem{text:qsTr("打开文件");enabled:win.selectedIds.length===1&&!!win.selected&&win.selected.status==="completed";onTriggered:win.openTask(win.selected,false)}
+  TaskMenuItem{text:qsTr("打开文件");enabled:win.selectedIds.length===1&&!!win.selected&&win.selected.status==="completed"&&!win.localIssue(win.selected);onTriggered:win.openTask(win.selected,false)}
   TaskMenuItem{text:qsTr("打开所在文件夹");enabled:win.selectedIds.length===1;onTriggered:win.openTask(win.selected,true)}
   TaskMenuItem{text:qsTr("选择 / 查看文件");enabled:win.selectedIds.length===1&&!!win.selected&&win.selected.url.startsWith("magnet:?")&&win.selected.files.length>0;onTriggered:win.showFiles(win.selected)}
   TaskMenuItem{text:qsTr("复制链接");enabled:win.selectedIds.length>0;onTriggered:downloadService.copyLinks(win.selectedIds)}
   MenuSeparator{}
   TaskMenuItem{text:qsTr("全选当前列表");enabled:rows.count>0;onTriggered:win.selectAll()}
+ }
+ Sheet {
+  id:clearDialog;title:qsTr("清理全部缺失记录？");width:Math.min(540,win.width-48)
+  contentItem:ColumnLayout{
+   Label{text:qsTr("将再次检查以下 %1 条记录，仅移除文件全部缺失的任务。不会删除磁盘文件。").arg(win.removeTargets.length);wrapMode:Text.Wrap;Layout.fillWidth:true}
+   ScrollView{Layout.fillWidth:true;Layout.preferredHeight:140;TextArea{readOnly:true;wrapMode:TextEdit.WrapAnywhere;text:win.removeTargets.map(t=>t.path).join("\n")}}
+   RowLayout{
+    Layout.alignment:Qt.AlignRight
+    Action{text:qsTr("取消");onClicked:clearDialog.close()}
+    Action{text:qsTr("仅清理记录");enabled:win.canOperate;onClicked:{downloadService.batch("clearMissing",win.removeTargets.map(t=>t.id),false);clearDialog.close()}}
+   }
+  }
  }
  Sheet {
   id:removeDialog;objectName:"removeDialog";title:qsTr("移除选中的 ")+win.removeTargets.length+qsTr(" 个任务？");width:Math.min(610,win.width-48)
@@ -541,7 +585,7 @@ ApplicationWindow {
    ScrollView{Layout.fillWidth:true;Layout.preferredHeight:110;TextArea{readOnly:true;selectByMouse:true;wrapMode:TextEdit.WrapAnywhere;text:win.removeTargets.map(t=>"#"+t.id+" "+t.name+"\n"+t.path).join("\n");color:win.muted}}
    Label{text:qsTr("仅移除：保留下载文件、临时文件、恢复记录和缓存。\n同时删除：仅将归属已登记且身份未变的文件及缓存送入回收站。未登记、被修改或额外文件会阻止删除；无法可靠回收时停止，无永久删除选项。空目录保留。");Layout.fillWidth:true;wrapMode:Text.Wrap;color:win.muted}
    Action{text:qsTr("仅移除任务，保留文件");Layout.fillWidth:true;enabled:win.canOperate;onClicked:{downloadService.batch("remove",win.removeTargets.map(t=>t.id),false);removeDialog.close()}}
-   Action{text:qsTr("同时将下载文件送入回收站");Layout.fillWidth:true;enabled:win.canOperate;onClicked:{downloadService.batch("remove",win.removeTargets.map(t=>t.id),true);removeDialog.close()}}
+   Action{text:qsTr("同时将下载文件送入回收站");visible:!win.latest.some(t=>t.relocated&&win.removeTargets.some(v=>v.id===t.id));Layout.fillWidth:true;enabled:win.canOperate;onClicked:{downloadService.batch("remove",win.removeTargets.map(t=>t.id),true);removeDialog.close()}}
    Action{id:cancelRemove;text:qsTr("取消");Layout.alignment:Qt.AlignRight;onClicked:removeDialog.close();Keys.onReturnPressed:removeDialog.close();Keys.onEnterPressed:removeDialog.close()}
   }
  }

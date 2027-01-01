@@ -8,6 +8,7 @@
 #include <optional>
 #include <deque>
 #include <map>
+#include <set>
 #include <functional>
 namespace core {
 struct ServiceTask {
@@ -19,7 +20,10 @@ struct ServiceTask {
   bool recheck_required=false;
   std::string url,path,expected,digest,error,worker_error;
   bool browser_authorization_needed=false,automatic_capture=false;
-  std::string browser_file;
+  std::string browser_file,local_state="available",location,local_message;
+  uint64_t revision=0;
+  std::set<std::string> absent;
+  std::string browser_digest;
   ULONGLONG browser_update=0;
   uint64_t bytes=0,total=0;
   core::HttpControl control;
@@ -32,6 +36,7 @@ struct ServiceTask {
 struct FileSnapshot { int index=0; std::string name,path,diskPath; std::optional<uint64_t> size,completed; bool selected=true; };
 struct RecoverySnapshot { std::string state="none",message; bool canResume=false,canRetry=false; };
 struct TaskSnapshot {
+ std::string fileState,localMessage;bool relocated=false;
  int id=0,phase=0;std::string name,url,path,status,digest,errorCode,errorMessage;
  uint64_t bytes=0;std::optional<uint64_t> total;double speed=0;
  bool retryable=false,pause=false,resume=false,retry=false,remove=false,selectFiles=false,pauseRequested=false;
@@ -74,6 +79,7 @@ public:
   bool poll();
   void sample();
   std::vector<int> create(std::wstring const& input,std::filesystem::path destination,std::wstring const& suggested=L"");
+  void repair(int id);
   void action(int id,std::string const& action);
   void apply_selection(ServiceTask&,std::vector<int> const&);
   static std::vector<MagnetFile> files(ServiceTask const&);

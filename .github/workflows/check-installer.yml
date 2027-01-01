@@ -153,15 +153,17 @@ jobs:
             if (!$opened) { throw 'Updated UI did not relaunch with the packaged window title' }
           }
       - name: Check low space and recovery on a disposable virtual disk
-        if: inputs.tag == 'v0.10.10' && inputs.previous_tag == ''
+        if: inputs.tag == 'v0.10.11' && inputs.previous_tag == ''
         uses: actions/checkout@v4
         with:
           path: qa
           persist-credentials: false
-          sparse-checkout: tests/eego_space.py
+          sparse-checkout: |
+            tests/eego_space.py
+            tests/eego_offline.py
           sparse-checkout-cone-mode: false
       - name: Test known size and streaming writes after freeing space
-        if: inputs.tag == 'v0.10.10' && inputs.previous_tag == ''
+        if: inputs.tag == 'v0.10.11' && inputs.previous_tag == ''
         shell: pwsh
         env:
           PYTHONUTF8: '1'
@@ -182,6 +184,12 @@ jobs:
             $dir = New-Item -ItemType Directory -Path "$($vol.DriveLetter):\scratch"
             python qa/tests/eego_space.py "$env:LOCALAPPDATA/Programs/Eego/core/task_service_host_r3.exe" $dir.FullName
             if ($LASTEXITCODE) { throw 'Low space recovery test failed' }
+            $hostExe = "$env:LOCALAPPDATA/Programs/Eego/core/task_service_host_r3.exe"
+            $library = "$image.library"
+            python qa/tests/eego_offline.py $hostExe $library $dir.FullName
+            if ($LASTEXITCODE) { throw 'Online initialization failed' }
           } finally {
             Dismount-DiskImage -ImagePath $image
           }
+          python qa/tests/eego_offline.py $hostExe $library
+          if ($LASTEXITCODE) { throw 'Offline cleanup guard failed' }

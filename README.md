@@ -1,20 +1,29 @@
 <p align="center"><img src="apps/Eego/assets/eego-face.png" width="88" alt="鹅鹅下载图标"></p>
 <h1 align="center">Eego 鹅鹅下载</h1>
 <p align="center">Windows 下载工具，统一管理网页链接、磁力链接和 BT 种子。</p>
-<p align="center"><strong><a href="https://github.com/RePiplup/Eego/releases/download/v0.10.10/Eego-0.10.10-windows-x64-setup.exe">下载 Windows x64 安装包 · 0.10.10</a></strong></p>
+<p align="center"><strong><a href="https://github.com/RePiplup/Eego/releases/download/v0.10.11/Eego-0.10.11-windows-x64-setup.exe">下载 Windows x64 安装包 · 0.10.11</a></strong></p>
 <p align="center"><a href="https://github.com/RePiplup/Eego/releases/latest">最新发布</a> · <a href="#浏览器接管">浏览器接管</a> · <a href="https://github.com/RePiplup/Eego/issues/new">反馈问题</a> · <a href="apps/Eego/README.md">构建指南</a></p>
 
-![鹅鹅下载 0.10.10 在 Windows 上管理已完成、下载中和排队中的任务，使用本地测试文件演示](docs/images/eego-0.10.10.png)
+![鹅鹅下载 0.10.11 在 Windows 上识别移走的文件，展示重新下载和清理缺失记录入口](docs/images/eego-0.10.11.png)
 
-## 0.10.10 更新
+## 0.10.11 更新
 
-- 浏览器先暂停原下载，等鹅鹅校验并保存文件后再取消。直连中途断开时，扩展会尝试恢复原下载。
-- 空间不足时显示还需多少空间。释放空间后，直接重试原任务。大文件采用动态分块，减少断点记录占用。
-- 磁力任务显示获取文件清单、等待节点和连接情况。打开完整详情可查看 DHT 节点数、候选对端和 Tracker 错误数。
+在资源管理器中移走或删除文件后，鹅鹅会保留下载历史，并在「已完成」和「有异常」中标出本地文件状态。**不会自动重新下载，也不会自动清理记录。**
+
+| 遇到的情况 | 可以这样处理 |
+| --- | --- |
+| 文件不存在 | 从回收站还原到原位置，或选中任务点「重新定位…」。确实需要再下一次时点「重新下载」。 |
+| 同名文件内容已更改 | 点「重新校验」核对内容。需要保留两个版本时，在完整详情中点「另存新任务」。 |
+| BT 文件不完整 | 点「补全」，按原选择校验并补下载缺失的数据。旧任务可能要先从节点重新获取种子信息。 |
+| 存储不可用 | 检查设备连接和访问权限，接回后点「重新检测」。离线任务不参与缺失清理。 |
+
+移动单个文件时选择新文件，多文件 BT 任务选择移动后的顶层文件夹。重新定位需通过内容校验，只更新记录，移除任务时保留新位置的文件。浏览器保存的文件需要先在原位置建立校验记录。
+
+如果只想整理列表，点击「清理缺失…」或右键选择「清理缺失记录…」。确认前请检查完整列表，这项操作覆盖全部任务。提交时会再次检查，跳过已还原、部分缺失和不可访问的任务。
 
 ## 开始下载
 
-1. 运行上方安装包，从开始菜单打开 **Eego**。安装包尚未签名，请从本仓库下载并按[发布说明](https://github.com/RePiplup/Eego/releases/tag/v0.10.10)核对 SHA-256。
+1. 运行上方安装包，从开始菜单打开 **Eego**。安装包尚未签名，请从本仓库下载并按[发布说明](https://github.com/RePiplup/Eego/releases/tag/v0.10.11)核对 SHA-256。
 2. 点击 **新建任务**，粘贴 HTTP、HTTPS 或磁力链接，每行一个。已有种子文件可点 **打开本地种子…**。
 3. 选择目录，点 **添加到队列**。磁力链接读到文件清单后可以勾选所需文件。
 
@@ -58,4 +67,4 @@
 
 ## 源码与许可
 
-[对应源码包](https://github.com/RePiplup/Eego/releases/download/v0.10.10/Eego-0.10.10-sources.zip) 包含应用、核心、构建脚本、依赖源码和 Qt 源码，普通使用无需下载。详见[构建与共享库替换说明](apps/Eego/README.md)、[许可证](COPYING)和[第三方声明](LICENSES)。
+[对应源码包](https://github.com/RePiplup/Eego/releases/download/v0.10.11/Eego-0.10.11-sources.zip) 包含应用、核心、构建脚本、依赖源码和 Qt 源码，普通使用无需下载。详见[构建与共享库替换说明](apps/Eego/README.md)、[许可证](COPYING)和[第三方声明](LICENSES)。

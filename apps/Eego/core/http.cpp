@@ -113,7 +113,7 @@ struct Response {
       target.append(c.lpszExtraInfo, c.dwExtraInfoLength);
     if (target.empty())
       target = L"/";
-    session.h = WinHttpOpen(L"Eego/0.10.10",
+    session.h = WinHttpOpen(L"Eego/0.10.11",
                             WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0);
     check(session.h != nullptr);
     check(WinHttpSetTimeouts(session.h, discovery?2000:5000, discovery?2000:5000, discovery?2500:10000, discovery?2500:10000));

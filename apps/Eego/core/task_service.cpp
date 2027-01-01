@@ -57,6 +57,14 @@ void prepare_output(Task& t,bool starting=false) {
   auto& inv=t.inventory;
   if(!inv.magnet || t.magnet_state==inv.target)return;
   auto state=t.magnet_state;
+  if(!inv.output.empty() && fs::exists(state/L"repair.record")){
+    if(starting)for(auto const& f:magnet_files(t.path,state))if(f.selected){
+      auto path=physical_file(t,fs::u8path(f.path));
+      if(!inv.accepts(path)||!inv.entries.count(path)||inv.entries.at(path)!=managed::identity(path))
+        throw std::runtime_error("补全前文件身份发生变化，请检查原文件");
+    }
+    return;
+  }
   auto old=inv.target/L"files";
   reject_bt_reparse(old);
   bool finished=fs::exists(state/L"files.record");
@@ -210,14 +218,21 @@ void clean_completed(Task const& t) {
     }
     if(fs::is_empty(boundary))fs::remove(boundary);
   }
-  for(auto name:{L"dht.record",L"metadata.record",L"selection.record",L"magnet.owner"}){
+  for(auto name:{L"dht.record",L"repair.record"}){
     auto path=state/name;reject_bt_reparse(path);fs::remove(path);
   }
   lock.remove_on_release();
 }
 bool overlapping(Task const& a,Task const& b) {
-  auto ap=fs::weakly_canonical(fs::u8path(a.path)).make_preferred().wstring();
-  auto bp=fs::weakly_canonical(fs::u8path(b.path)).make_preferred().wstring();
+  auto canonical=[](Task const& t){
+    auto path=fs::u8path(t.path);
+    std::error_code ec;
+    auto resolved=fs::weakly_canonical(path,ec);
+    if(ec && (t.status==3||t.status==7))resolved=path.lexically_normal();
+    else if(ec)throw std::runtime_error("无法确认保存位置，请检查磁盘连接");
+    return resolved.make_preferred().wstring();
+  };
+  auto ap=canonical(a),bp=canonical(b);
   auto inside=[](std::wstring const& child,std::wstring const& parent){
     return child.size()>=parent.size()&&CompareStringOrdinal(child.data(),int(parent.size()),parent.data(),int(parent.size()),TRUE)==CSTR_EQUAL
       &&(child.size()==parent.size()||child[parent.size()]==L'\\');
@@ -375,25 +390,34 @@ void TaskService::load_tasks() {
       // the reserved native target and must never enter our deletion inventory.
       if(!(in>>std::quoted(t->browser_file)) || t->inventory.magnet)
         throw std::runtime_error("invalid browser download record");
-      std::error_code ec;
-      auto file=fs::u8path(t->browser_file);
-      if(!file.is_absolute() || !fs::is_regular_file(file,ec) || fs::file_size(file,ec)!=t->total || ec){
-        t->status=4;t->error="浏览器保存的文件已移动或大小改变";t->browser_file.clear();
+      if(!fs::u8path(t->browser_file).is_absolute())throw std::runtime_error("浏览器保存路径无效");
+    }
+    // Older versions conflated a disappeared or modified output with a transfer error.
+    if(t->status==4 && t->digest.size()==64 && (t->error.find("file_size")!=std::string::npos ||
+       t->error=="completed file hash changed" || t->error=="BT file SHA-256 changed")){
+      t->status=3;t->error.clear();reconciled=true;
+    }
+    if(t->status==3 || t->status==7){
+      auto record=data_dir/("location-"+std::to_string(t->id)+".record");
+      if(fs::exists(record)){
+        std::string binding,path,hash;
+        std::istringstream saved(load_record(record));
+        if(saved>>std::quoted(binding)>>std::quoted(path)>>std::quoted(hash) && binding==t->inventory.binding &&
+           (path.empty()||fs::u8path(path).is_absolute())){
+          t->location=path;t->browser_digest=hash;
+        }
       }
+      t->local_state="checking";
     }
     if(fs::exists(data_dir/("completion-"+std::to_string(t->id)+".record")))receipt(*t);
-    if(t->inventory.magnet)prepare_existing_layout(*t,data_dir);
+    if(t->inventory.magnet && (t->status!=3 || t->inventory.output.empty()))prepare_existing_layout(*t,data_dir);
     if(t->status==0||t->status==1) { t->status=2; t->error="重开后已暂停，点击恢复继续"; }
     try {
       if(t->status==3 && t->inventory.magnet && t->inventory.output.empty() && t->magnet_state!=t->inventory.target)
         verify_completed_on_load(*t);
-      prepare_output(*t);
+      if(t->status!=3 || t->inventory.output.empty())prepare_output(*t);
     }
     catch(std::exception const& e){t->status=4;t->error=e.what();}
-    if(t->status==3) {
-      try {verify_completed_on_load(*t);}
-      catch(std::exception const &e){t->status=4;t->error=e.what();}
-    }
     if(t->url.rfind("magnet:?",0)==0&&fs::exists(t->magnet_state/L"metadata.record")) {
       try {uint64_t selected_total=0;for(auto const&f:magnet_files(t->path,t->magnet_state))if(f.selected)selected_total+=f.size;t->total=selected_total;}
       catch(std::exception const&e){t->status=4;t->error=e.what();}
@@ -608,6 +632,48 @@ void TaskService::apply_selection(Task &t,std::vector<int> const&indexes) {
 std::vector<MagnetFile> TaskService::files(ServiceTask const&t){return magnet_files(t.path,t.magnet_state);}
 bool TaskService::can_select(ServiceTask const&t){return t.url.rfind("magnet:?",0)==0&&t.status!=1&&!t.removing&&t.inventory.output.empty()&&fs::exists(t.magnet_state/L"metadata.record")&&!fs::exists(fs::u8path(t.path)/L"files");}
 ServiceTask& TaskService::find(int id){for(auto&t:tasks_)if(t->id==id)return *t;throw std::runtime_error("task not found");}
+void TaskService::repair(int id){
+  auto& t=find(id);
+  if(closing||storage_failed||t.removing||!t.location.empty()||
+     (t.status!=3 && t.status!=7)||(t.local_state!="missing"&&t.local_state!="partial"))
+    throw std::runtime_error("请先检查文件状态");
+  auto& inv=t.inventory;
+  if(inv.magnet){
+    auto root=t.magnet_state;
+    TaskLock lock(root/L"magnet.lock",true);
+    auto record=root/L"files.record";
+    if(inv.output.empty()||sha256(load_record(record))!=t.digest)throw std::runtime_error("无法确认原文件清单");
+    std::vector<MagnetFile> missing;
+    uint64_t space=0;
+    for(auto f:magnet_files(t.path,root)){
+      if(!f.selected)continue;
+      auto path=physical_file(t,fs::u8path(f.path));
+      reject_bt_reparse(path);
+      if(!inv.accepts(path)||path.lexically_normal()!=path)throw std::runtime_error("文件位置无效");
+      if(!fs::exists(path)){missing.push_back(f);space+=f.size;}
+      else if(!owned(t,path)||t.absent.count(path.u8string()))throw std::runtime_error("原文件已变动，请重新校验");
+    }
+    if(missing.empty())throw std::runtime_error("文件已还原，请重新校验");
+    FileStore::require_space(inv.output.parent_path(),space);
+    std::ostringstream owner;owner<<lt::parse_magnet_uri(t.url).info_hashes.v1<<'\n'<<inv.target.u8string();
+    save_record(root/L"magnet.owner",owner.str());
+    for(auto const& f:missing){
+      auto path=physical_file(t,fs::u8path(f.path));
+      FileStore::prepare(path,f.size,false);inv.event(path,{});
+    }
+    inv.save();
+    fs::rename(record,root/L"repair.record");
+    lock.remove_on_release();
+  }else{
+    if(fs::exists(inv.target))throw std::runtime_error("已有同名文件，已保留原文件");
+    t.browser_file.clear();
+    t.browser_digest.clear();
+    std::error_code ignored;fs::remove(data_dir/("location-"+std::to_string(id)+".record"),ignored);
+  }
+  ++t.revision;t.status=0;t.local_state="available";t.absent.clear();t.local_message.clear();
+  t.bytes=0;t.digest.clear();t.error.clear();t.recheck_required=true;
+  persist();publish_changes(true);
+}
 void TaskService::action(int id,std::string const&a){
   if(closing||storage_failed)throw std::runtime_error("task service unavailable");
   auto&t=find(id);if(t.removing)throw std::runtime_error("task being removed");
@@ -636,13 +702,16 @@ TaskSnapshot TaskService::snapshot(ServiceTask const&t)const {
  s.bytes=t.bytes;if(t.total)s.total=t.total;s.speed=t.speed;s.digest=t.digest;
  s.pause=(t.status==0||t.status==1)&&!closing&&!storage_failed;s.resume=t.status==2&&!closing&&!storage_failed;s.retry=(t.status==4||t.status==6)&&!closing&&!storage_failed;s.selectFiles=can_select(t)&&!closing&&!storage_failed;
  s.remove=!t.removing&&!closing&&!storage_failed;
+ if(!t.removing && (t.status==3||t.status==7)){
+   s.fileState=t.local_state;s.localMessage=t.local_message;s.relocated=!t.location.empty();
+ }
  if(!t.removing && (t.browser_update || t.status==7)){
    s.status=t.status==7?"completed":"downloading";
    s.recovery.state="browser";
    s.recovery.message="由浏览器传输和保存。移除记录时保留浏览器文件。";
    s.retry=s.resume=s.pause=false;
    if(t.status==7){
-     s.path=t.browser_file;
+     s.path=t.location.empty()?t.browser_file:t.location;
      s.name=fs::u8path(s.path).filename().u8string();
    }
    FileSnapshot file;file.name=s.name;file.path=s.path;file.size=s.total;file.completed=s.bytes;
@@ -654,7 +723,11 @@ TaskSnapshot TaskService::snapshot(ServiceTask const&t)const {
  if(s.status=="failed"){s.errorCode=t.browser_authorization_needed?"BROWSER_AUTHORIZATION_REQUIRED":t.status==6?"METADATA_TIMEOUT":"NATIVE_ERROR";s.errorMessage=t.error;s.retryable=s.retry;}
  if(s.status=="failed"){
    auto& m=s.errorMessage;
-   if(m=="FileStore Windows error 112"||m=="FileStore Windows error 39")
+   if(m.rfind("filesystem error",0)==0||m.rfind("filesystem::",0)==0)
+     m="无法访问下载文件，请检查保存位置、磁盘连接和读写权限。";
+   else if(m=="completed file hash changed"||m=="BT file SHA-256 changed")m="文件内容已更改，已保留原文件。";
+   else if(m=="checkpoint data file missing")m="断点对应的临时文件已移走或删除，请新建任务。";
+   else if(m=="FileStore Windows error 112"||m=="FileStore Windows error 39")
      m="磁盘空间不足，请释放空间后重试。";
    if(m.rfind("磁盘空间不足",0)==0)s.errorCode="DISK_FULL";
    else if(m=="truncated HTTP body"||m=="empty body")m="下载中断，服务器未发送完整文件。请检查网络后重试。";
@@ -678,6 +751,7 @@ TaskSnapshot TaskService::snapshot(ServiceTask const&t)const {
   s.name="磁力任务 #"+std::to_string(t.id);
   if(fs::exists(t.magnet_state/L"metadata.record")||fs::exists(t.magnet_state/L"files.record")) {
    auto manifest=magnet_files(t.path,t.magnet_state);
+   if(s.relocated)s.path=t.location;
    const MagnetFile* chosen=nullptr;
    size_t selected_count=0;
    for(const auto& file:manifest) {
@@ -691,7 +765,8 @@ TaskSnapshot TaskService::snapshot(ServiceTask const&t)const {
    }
    std::lock_guard<std::mutex> guard(t.control.file_progress_mutex);
    for(auto const&f:manifest){FileSnapshot v;v.index=f.index;v.name=fs::u8path(f.path).filename().u8string();v.path=f.path;v.diskPath=physical_file(t,fs::u8path(f.path)).u8string();v.size=f.size;v.selected=f.selected;
-    if(!f.selected)v.completed=0;
+    if(s.relocated)v.diskPath=(selected_count==1?fs::u8path(s.path):fs::u8path(s.path)/fs::u8path(f.path).relative_path().lexically_relative(*fs::u8path(f.path).begin())).u8string();
+    if(!f.selected||t.absent.count(v.diskPath))v.completed=0;
     else if(t.status==3)v.completed=f.size;
     else if(!t.recheck_required&&t.control.file_progress_valid&&size_t(f.index)<t.control.file_progress.size())v.completed=std::min<uint64_t>(f.size,std::max<int64_t>(0,t.control.file_progress[f.index]));
     s.files.push_back(std::move(v));
@@ -701,13 +776,13 @@ TaskSnapshot TaskService::snapshot(ServiceTask const&t)const {
    auto params=lt::parse_magnet_uri(t.url,ec);
    if(!ec && !params.name.empty())s.name=params.name;
   }
- }else {FileSnapshot f;f.name=s.name;f.path=t.path;f.size=s.total;if(!t.recheck_required)f.completed=t.bytes;s.files.push_back(std::move(f));}
+ }else {if(s.relocated){s.path=t.location;s.name=fs::u8path(s.path).filename().u8string();}FileSnapshot f;f.name=s.name;f.path=s.path;f.size=s.total;if(!t.recheck_required)f.completed=t.bytes;s.files.push_back(std::move(f));}
  return s;
 }
 std::vector<TaskSnapshot> TaskService::snapshots()const {std::vector<TaskSnapshot> out;for(auto const&t:tasks_)out.push_back(snapshot(*t));return out;}
 namespace {
 std::string fingerprint(TaskSnapshot const&s){std::ostringstream o;
- o<<s.id<<'|'<<s.name<<'|'<<s.status<<'|'<<s.phase<<'|'<<s.bytes<<'|'<<s.total.value_or(0)<<'|'<<int(s.speed)<<'|'<<s.errorCode<<'|'<<s.errorMessage<<'|'<<s.digest<<'|'<<s.pauseRequested<<'|'<<s.selectFiles<<'|'<<s.recovery.state<<'|'<<s.dhtNodes<<'|'<<s.peers<<'|'<<s.candidates<<'|'<<s.trackerErrors;
+ o<<s.fileState<<'|'<<s.localMessage<<'|'<<s.path<<'|'<<s.id<<'|'<<s.name<<'|'<<s.status<<'|'<<s.phase<<'|'<<s.bytes<<'|'<<s.total.value_or(0)<<'|'<<int(s.speed)<<'|'<<s.errorCode<<'|'<<s.errorMessage<<'|'<<s.digest<<'|'<<s.pauseRequested<<'|'<<s.selectFiles<<'|'<<s.recovery.state<<'|'<<s.dhtNodes<<'|'<<s.peers<<'|'<<s.candidates<<'|'<<s.trackerErrors;
  for(auto const&f:s.files)o<<'|'<<f.index<<':'<<f.selected<<':'<<(f.completed?std::to_string(*f.completed):"?");return o.str();
 }
 }
@@ -722,7 +797,7 @@ EventBatch TaskService::events(uint64_t after,std::string const&instance)const {
  if(!out.resetRequired)for(auto const&e:events_)if(e.seq>after)out.events.push_back(e);return out;
 }
 void TaskService::clear_stopped_tasks(){for(auto const&t:tasks_)if(t->worker.joinable())throw std::runtime_error("cannot clear active workers");tasks_.clear();publish_changes(true);}
-void TaskService::request_remove(int id,bool delete_files){if(closing||storage_failed)throw std::runtime_error("task service unavailable");auto&t=find(id);if(t.removing)throw std::runtime_error("task being removed");t.removing=true;t.delete_files=delete_files;if(t.status==1)t.control.pause=true;}
+void TaskService::request_remove(int id,bool delete_files){if(closing||storage_failed)throw std::runtime_error("task service unavailable");auto&t=find(id);if(t.removing)throw std::runtime_error("task being removed");if(delete_files&&!t.location.empty())throw std::runtime_error("重新定位的文件仅允许移除记录");t.removing=true;t.delete_files=delete_files;if(t.status==1)t.control.pause=true;}
 bool TaskService::remove_stopped(std::function<void(std::vector<fs::path> const&)> recycle){
  bool changed=false;
  for(size_t i=0;i<tasks_.size();){auto&t=*tasks_[i];if(!t.removing||t.status==1){++i;continue;}
@@ -730,6 +805,7 @@ bool TaskService::remove_stopped(std::function<void(std::vector<fs::path> const&
    catch(std::exception const&e){t.removing=false;t.delete_files=false;t.error=e.what();persist();throw;}}
   auto removed=std::move(tasks_[i]);tasks_.erase(tasks_.begin()+i);
   try{save_tasks();}catch(...){removed->removing=false;tasks_.insert(tasks_.begin()+i,std::move(removed));throw;}
+  std::error_code ignored;fs::remove(data_dir/("location-"+std::to_string(removed->id)+".record"),ignored);
   if(!receipt(*removed).empty())receipt(*removed,std::string{});
   changed=true;
  }
