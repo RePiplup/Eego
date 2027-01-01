@@ -96,6 +96,11 @@ void prepare_output(Task& t,bool starting=false) {
     reject_bt_reparse(e.path());
     if(!e.is_directory()&&!selected.count(e.path().lexically_relative(old)))throw std::runtime_error("原目录含有任务以外的文件，已保留原目录");
   }
+  if(starting && inv.output.empty()){
+    uint64_t required=0;
+    for(const auto& f:manifest)if(f.selected && !fs::exists(old/fs::u8path(f.path)))required+=f.size;
+    FileStore::require_space(inv.target.parent_path(),required);
+  }
   for(auto const& f:manifest)if(f.selected){
     auto relative=fs::u8path(f.path);
     auto prior=old/relative;
@@ -647,11 +652,25 @@ TaskSnapshot TaskService::snapshot(ServiceTask const&t)const {
  if(t.removing)s.pause=s.resume=s.retry=s.selectFiles=false;
  s.pauseRequested=t.status==1&&t.control.pause;s.dhtNodes=t.control.bt_dht_nodes;s.peers=t.control.bt_peers;s.candidates=t.control.bt_candidates;s.trackerErrors=t.control.bt_tracker_errors;
  if(s.status=="failed"){s.errorCode=t.browser_authorization_needed?"BROWSER_AUTHORIZATION_REQUIRED":t.status==6?"METADATA_TIMEOUT":"NATIVE_ERROR";s.errorMessage=t.error;s.retryable=s.retry;}
+ if(s.status=="failed"){
+   auto& m=s.errorMessage;
+   if(m=="FileStore Windows error 112"||m=="FileStore Windows error 39")
+     m="磁盘空间不足，请释放空间后重试。";
+   if(m.rfind("磁盘空间不足",0)==0)s.errorCode="DISK_FULL";
+   else if(m=="truncated HTTP body"||m=="empty body")m="下载中断，服务器未发送完整文件。请检查网络后重试。";
+   else if(m=="resume file size mismatch"||m=="checkpoint identity mismatch")m="断点记录与文件不一致，已保留原文件。请重新新建任务。";
+   else if(m=="checkpoint too large")m="断点记录过大，无法保存。";
+   else if(m.rfind("WinHTTP error ",0)==0)m="网络连接失败，请检查网站和网络后重试（错误码 "+m.substr(14)+"）。";
+   else if(m.rfind("HTTP ",0)==0 && m.find(';')!=std::string::npos)m=m.substr(0,m.find(';'))+"，请检查下载链接和网站访问权限。";
+   else if(m.rfind("FileStore Windows error ",0)==0)m="文件读写失败，请检查磁盘和文件权限（错误码 "+m.substr(24)+"）。";
+ }
  if(s.errorMessage=="server returned an HTML page, not a downloadable file; check the link in browser")
    s.errorMessage="此地址返回了网页。请在原网页点击文件下载按钮，或使用文件的直接下载地址。";
  auto&r=s.recovery;r.canResume=s.resume;r.canRetry=s.retry;
  if(t.status==1&&(s.phase==2||(s.phase==0&&t.recheck_required))){r.state="checking";r.message="正在重新校验已有数据；进度可能调整，不能将文件预分配大小视为已完成。";}
  else if(t.status==2){r.state=t.recheck_required?"recheck_required":"paused";r.message=t.recheck_required?"服务重启后已暂停。继续将核验断点与已有文件；当前记录进度尚未重新验证。":"暂停已确认。继续时由内核核验断点；不支持 Range 的 HTTP 源可能从零重下。";}
+ else if(s.errorCode=="DISK_FULL"){r.state="retry_available";r.message="释放目标磁盘空间后点击重试。更改默认目录只对新任务生效。";}
+ else if(t.status==1&&s.phase==5){r.message="正在查找提供文件清单的节点，最多等待 5 分钟。Tracker 连接失败时仍会通过 DHT 搜索。";}
  else if(s.status=="failed"){r.state="retry_available";r.message="下载已停止，已保留可恢复数据。排除网络或磁盘问题后手动重试；不会自动重试。";}
  else if(t.status==1&&s.phase==6){r.message="正在等待可用对端，当前没有传输；可暂停后稍后继续。";}
  if(t.url.rfind("magnet:?",0)==0){

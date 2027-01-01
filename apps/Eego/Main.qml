@@ -83,7 +83,7 @@ ApplicationWindow {
   if(downloadService.busyId===t.id)return qsTr("正在提交")
   if(t.status==="removing")return qsTr("正在停止并移除")
   if(t.pauseRequested)return qsTr("正在暂停")
-  return ({completed:qsTr("已完成"),paused:qsTr("已暂停"),failed:qsTr("下载失败"),queued:qsTr("等待中"),downloading:qsTr("下载中"),fetching:t.phase===2?qsTr("校验中"):qsTr("连接中"),choosing:qsTr("待选文件")})[t.status]||t.status
+  return ({completed:qsTr("已完成"),paused:qsTr("已暂停"),failed:qsTr("下载失败"),queued:qsTr("等待中"),downloading:qsTr("下载中"),fetching:t.phase===2?qsTr("校验中"):t.phase===5?qsTr("获取清单"):t.phase===6?qsTr("等待节点"):qsTr("连接中"),choosing:qsTr("待选文件")})[t.status]||t.status
  }
  function group(t,n) {
   return n==="all"||n==="active"&&["downloading","fetching","queued","choosing"].includes(t.status)||n==="paused"&&t.status==="paused"||n==="completed"&&t.status==="completed"||n==="issues"&&t.status==="failed"
@@ -347,7 +347,7 @@ ApplicationWindow {
         ColumnLayout{
          Layout.preferredWidth:88;spacing:4
          Label{text:win.status(row.task);color:row.task.status==="failed"?"#a63f45":row.task.status==="completed"?"#2b7e65":row.task.status==="downloading"?win.blue:win.ink;font.pixelSize:12}
-         Label{text:row.task.recovery?.state==="browser"?qsTr("浏览器传输"):row.task.status==="downloading"?win.sizeText(row.task.speed)+"/s":row.task.status==="queued"?qsTr("等待核心调度"):row.task.status==="completed"?qsTr("文件已保存"):"—";font.pixelSize:11;color:win.muted}
+         Label{text:row.task.recovery?.state==="browser"?qsTr("浏览器传输"):row.task.status==="downloading"?win.sizeText(row.task.speed)+"/s":row.task.status==="fetching"&&[5,6].includes(row.task.phase)?("DHT "+(row.task.bt?.dhtNodes||0)+" · "+(row.task.bt?.peers||0)+qsTr(" 对端")):row.task.status==="queued"?qsTr("等待核心调度"):row.task.status==="completed"?qsTr("文件已保存"):"—";font.pixelSize:11;color:win.muted}
         }
         RowLayout{
          Layout.minimumWidth:win.actionColumnWidth;Layout.maximumWidth:win.actionColumnWidth;spacing:4
@@ -436,7 +436,7 @@ ApplicationWindow {
     Accessible.name:qsTr("完整任务信息");readOnly:true;selectByMouse:true;wrapMode:TextEdit.WrapAnywhere;color:win.ink
     text:{
      const t=win.selected;if(!t)return ""
-     return t.name+"\n"+win.status(t)+qsTr("\n\n已接收 ")+win.sizeText(t.bytes)+" / "+win.sizeText(t.total)+qsTr("\n\n保存至\n")+t.path+qsTr("\n\n来源\n")+t.url+(t.error?qsTr("\n\n错误原因\n")+t.error.message:"")+(t.recovery?.message?qsTr("\n\n恢复说明\n")+t.recovery.message:"")+(t.digest?"\n\nSHA-256\n"+t.digest:"")
+     return t.name+"\n"+win.status(t)+(t.url.startsWith("magnet:")?("\nDHT "+t.bt.dhtNodes+qsTr(" 节点，已连接 ")+t.bt.peers+qsTr(" 个对端，候选 ")+t.bt.candidates+qsTr("，Tracker 错误 ")+t.bt.trackerErrors):"")+qsTr("\n\n已接收 ")+win.sizeText(t.bytes)+" / "+win.sizeText(t.total)+qsTr("\n\n保存至\n")+t.path+qsTr("\n\n来源\n")+t.url+(t.error?qsTr("\n\n错误原因\n")+t.error.message:"")+(t.recovery?.message?qsTr("\n\n恢复说明\n")+t.recovery.message:"")+(t.digest?"\n\nSHA-256\n"+t.digest:"")
     }
    }
   }

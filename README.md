@@ -1,14 +1,20 @@
 <p align="center"><img src="apps/Eego/assets/eego-face.png" width="88" alt="鹅鹅下载图标"></p>
 <h1 align="center">Eego 鹅鹅下载</h1>
 <p align="center">Windows 下载工具，统一管理网页链接、磁力链接和 BT 种子。</p>
-<p align="center"><strong><a href="https://github.com/RePiplup/Eego/releases/download/v0.10.9/Eego-0.10.9-windows-x64-setup.exe">下载 Windows x64 安装包 · 0.10.9 · 31.2 MiB</a></strong></p>
+<p align="center"><strong><a href="https://github.com/RePiplup/Eego/releases/download/v0.10.10/Eego-0.10.10-windows-x64-setup.exe">下载 Windows x64 安装包 · 0.10.10</a></strong></p>
 <p align="center"><a href="https://github.com/RePiplup/Eego/releases/latest">最新发布</a> · <a href="#浏览器接管">浏览器接管</a> · <a href="https://github.com/RePiplup/Eego/issues/new">反馈问题</a> · <a href="apps/Eego/README.md">构建指南</a></p>
 
-![鹅鹅下载 0.10.9 在 Windows 上管理已完成、下载中和排队中的任务，使用本地测试文件演示](docs/images/eego-0.10.9.png)
+![鹅鹅下载 0.10.10 在 Windows 上管理已完成、下载中和排队中的任务，使用本地测试文件演示](docs/images/eego-0.10.10.png)
+
+## 0.10.10 更新
+
+- 浏览器先暂停原下载，等鹅鹅校验并保存文件后再取消。直连中途断开时，扩展会尝试恢复原下载。
+- 空间不足时显示还需多少空间。释放空间后，直接重试原任务。大文件采用动态分块，减少断点记录占用。
+- 磁力任务显示获取文件清单、等待节点和连接情况。打开完整详情可查看 DHT 节点数、候选对端和 Tracker 错误数。
 
 ## 开始下载
 
-1. 运行上方安装包，从开始菜单打开 **Eego**。安装包尚未签名，请从本仓库下载并按[发布说明](https://github.com/RePiplup/Eego/releases/tag/v0.10.9)核对 SHA-256。
+1. 运行上方安装包，从开始菜单打开 **Eego**。安装包尚未签名，请从本仓库下载并按[发布说明](https://github.com/RePiplup/Eego/releases/tag/v0.10.10)核对 SHA-256。
 2. 点击 **新建任务**，粘贴 HTTP、HTTPS 或磁力链接，每行一个。已有种子文件可点 **打开本地种子…**。
 3. 选择目录，点 **添加到队列**。磁力链接读到文件清单后可以勾选所需文件。
 
@@ -25,14 +31,18 @@
 
 | 下载场景 | 文件由谁保存 |
 | --- | --- |
-| 普通附件 | 鹅鹅开始接收数据后，扩展才会停止浏览器下载。鹅鹅已退出时会自动启动。 |
-| 接管等待超时、网站拒绝直连 | 扩展尝试恢复浏览器下载。标记为「浏览器传输」的任务请在浏览器暂停或继续。 |
+| 普通附件 | 在鹅鹅完成校验并保存文件前，浏览器会保留暂停的原下载。鹅鹅已退出时会自动启动。 |
+| 排队或等待首批数据超过 30 秒、直连失败或中途断流 | 扩展尝试恢复浏览器下载，完成后同步实际路径并清理本次接管的临时文件。标记为「浏览器传输」的任务请在浏览器暂停或继续。 |
 | 已知大小不超过 32 KiB、已收完数据或来自 HTTP(S) 网页的 Blob 文件 | 浏览器保存，扩展登记实际路径。移除记录会保留浏览器文件。 |
 | 隐私窗口 | 不自动接管或登记。主动发送链接仍会在鹅鹅中创建任务。 |
 
 ## 常见问题
 
 **如何升级并保留记录？** 从 0.10.2 起，启动时会检查正式版，也可点「设置 → 检查更新」。手动升级请完全退出后安装到原目录。扩展未刷新时，请在浏览器扩展页重新加载。卸载前请先备份任务库和下载文件。
+
+**浏览器显示已暂停怎么办？** 正常接管时，请在鹅鹅中查看进度。若鹅鹅和浏览器都已暂停，只在其中一端继续，避免重复下载。若原连接已过期，请回到原网页重新获取链接。
+
+**磁盘空间不足怎么办？** 释放目标盘空间后点击重试。修改默认保存目录只影响新任务。没有提供文件大小的网站只能在写入时检查空间，重试时可能从头下载。已知大小的 HTTP 文件目前最多支持 16 TiB，仍受文件系统与可用空间限制。
 
 **为什么登录后仍然下载失败？** 发布版扩展不读取 Cookie。需要登录、验证码或一次性凭证时，请回到原网页，必要时关闭接管后重试。
 
@@ -48,4 +58,4 @@
 
 ## 源码与许可
 
-0.10.9 的安装包比 0.10.8 缩小约 79.5%。[对应源码包](https://github.com/RePiplup/Eego/releases/download/v0.10.9/Eego-0.10.9-sources.zip) 包含应用、核心、构建脚本、依赖源码和 Qt 源码，普通使用无需下载。详见[构建与共享库替换说明](apps/Eego/README.md)、[许可证](COPYING)和[第三方声明](LICENSES)。
+[对应源码包](https://github.com/RePiplup/Eego/releases/download/v0.10.10/Eego-0.10.10-sources.zip) 包含应用、核心、构建脚本、依赖源码和 Qt 源码，普通使用无需下载。详见[构建与共享库替换说明](apps/Eego/README.md)、[许可证](COPYING)和[第三方声明](LICENSES)。

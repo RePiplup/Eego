@@ -5,7 +5,7 @@ import os
 
 
 def write_sources(source: Path, target: Path):
-    trees = ("src", "apps", "browser", "tests", "LICENSES", "provenance",
+    trees = ("src", "apps", "browser", "docs/images", ".github/workflows", "tests", "LICENSES", "provenance",
              "audit/upstream/aria2", "audit/upstream/libtorrent", "dependencies/boost_1_82_0")
     with ZipFile(target, "x", ZIP_DEFLATED, compresslevel=2) as archive:
         for name in ("CMakeLists.txt", "README.md", "COPYING", "Update-Edge.cmd"):

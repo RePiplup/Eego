@@ -25,6 +25,7 @@ public:
   ~FileStore();
   void enqueue(std::function<void()> job);
   void barrier();
+  static void require_space(std::filesystem::path const &directory, std::uint64_t bytes);
   static void prepare(std::filesystem::path const &, std::uint64_t size,
                       bool existing, bool sparse=false);
   static void write(std::filesystem::path const &, std::uint64_t offset,

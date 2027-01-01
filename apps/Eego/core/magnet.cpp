@@ -90,7 +90,7 @@ void save_shared(lt::dht::dht_state const &state,HttpControl const &c) {
 struct DynamicBootstrap {
   using Clock=std::chrono::steady_clock;
   using Nodes=std::vector<std::pair<std::string,int>>;
-  Clock::time_point next=Clock::now()+std::chrono::seconds(5);
+  Clock::time_point next=Clock::now()+std::chrono::seconds(3);
   unsigned attempt=0;
   std::future<Nodes> pending;
   void poll(lt::session &session,HttpControl const &c){
@@ -137,13 +137,10 @@ void save_discovery(lt::session const&session,fs::path const&root,HttpControl co
   auto bytes=lt::write_session_params_buf(params,lt::session_handle::save_dht_state);
   save_record(root/L"dht.record",{bytes.begin(),bytes.end()});
 }
-void discovery_alerts(lt::session&session,HttpControl&c,std::map<std::string,int>&counts) {
-  std::vector<lt::alert*> alerts;session.pop_alerts(&alerts);
-  for(auto a:alerts) {
+void discovery_alert(lt::alert const *a,HttpControl&c,std::map<std::string,int>&counts) {
     if(std::getenv("HBT_DHT_DEBUG"))std::cout<<a->message()<<std::endl;
     if(auto d=lt::alert_cast<lt::dht_stats_alert>(a)){int nodes=0;for(auto const&b:d->routing_table)nodes+=b.num_nodes;counts[d->local_endpoint.address().to_string()]=nodes;int sum=0;for(auto const&v:counts)sum+=v.second;c.bt_dht_nodes=sum;}
     if(lt::alert_cast<lt::tracker_error_alert>(a))++c.bt_tracker_errors;
-  }
 }
 void connect(lt::torrent_handle const&h,lt::add_torrent_params const&p) {for(auto const &peer:p.peers)h.connect_peer(peer);}
 std::shared_ptr<lt::torrent_info> metadata_info(fs::path const&root,fs::path const&destination) {
@@ -241,13 +238,22 @@ int magnet_download(std::string const&uri,std::string const&directory,HttpContro
     p.flags &= ~(lt::torrent_flags::auto_managed|lt::torrent_flags::paused);
     p.flags |= lt::torrent_flags::upload_mode|lt::torrent_flags::default_dont_download;
     auto h=session.add_torrent(p);auto deadline=std::chrono::steady_clock::now()+std::chrono::minutes(5);auto next=std::chrono::steady_clock::now();
+    auto stats=next;
+    bool dhtReady=false;
     while(!c.pause) {
       bootstrap.poll(session,c);
       auto st=h.status();c.bt_peers=st.num_peers;c.bt_candidates=st.list_peers;if(st.errc)throw std::runtime_error(st.errc.message());
       if(st.has_metadata){ti=std::make_shared<lt::torrent_info>(*h.torrent_file());break;}
       auto now=std::chrono::steady_clock::now();if(now>=deadline){save_discovery(session,root,c);if(choose_files)return 5;throw std::runtime_error("暂未找到可提供元数据的节点；不代表资源不存在，可稍后重试");}
-      if(now>=next){connect(h,parsed);session.post_dht_stats();h.force_dht_announce();save_discovery(session,root,c);std::cout<<"BT discovery: dht="<<c.bt_dht_nodes<<" connected="<<c.bt_peers<<" known_peers="<<c.bt_candidates<<" tracker_errors="<<c.bt_tracker_errors<<std::endl;next=now+std::chrono::seconds(30);}
-      discovery_alerts(session,c,counts);
+      if(now>=stats){session.post_dht_stats();stats=now+std::chrono::seconds(2);}
+      // The first announce may precede bootstrap. Don't wait 30s to use the first routes.
+      if(!dhtReady && c.bt_dht_nodes>0){
+        dhtReady=true;
+        if(!c.bt_peers && !c.bt_candidates)next=now;
+      }
+      if(now>=next){connect(h,parsed);h.force_dht_announce();save_discovery(session,root,c);std::cout<<"BT discovery: dht="<<c.bt_dht_nodes<<" connected="<<c.bt_peers<<" known_peers="<<c.bt_candidates<<" tracker_errors="<<c.bt_tracker_errors<<std::endl;next=now+std::chrono::seconds(30);}
+      std::vector<lt::alert*> alerts;session.pop_alerts(&alerts);
+      for(auto a:alerts)discovery_alert(a,c,counts);
       std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
     save_discovery(session,root,c);h.pause();
@@ -280,6 +286,9 @@ int magnet_download(std::string const&uri,std::string const&directory,HttpContro
     for(auto i:ti->files().file_range())if(!chosen[int(i)])p.file_priorities[int(i)]=lt::dont_download;
     auto h=session.add_torrent(p);auto next=std::chrono::steady_clock::now();bool pausing=false;auto pause_deadline=next;
     c.bt_dht_nodes=0;c.bt_peers=0;
+    std::map<std::string,int> counts;
+    auto stats=next;
+    bool dhtReady=false;
     while(true) {
       bootstrap.poll(session,c);
       auto st=h.status();c.bt_peers=st.num_peers;c.bt_candidates=st.list_peers;if(st.errc)throw std::runtime_error(st.errc.message());
@@ -293,9 +302,16 @@ int magnet_download(std::string const&uri,std::string const&directory,HttpContro
       if(st.is_finished&&st.state!=lt::torrent_status::checking_files&&st.state!=lt::torrent_status::checking_resume_data){finished=true;h.pause();break;}
       auto now=std::chrono::steady_clock::now();
       if(c.pause&&!pausing){h.pause();pausing=true;pause_deadline=now+std::chrono::seconds(30);}
+      if(!pausing&&now>=stats){
+        session.post_dht_stats();stats=now+std::chrono::seconds(3);
+        if(!dhtReady && c.bt_dht_nodes>0){
+          dhtReady=true;
+          if(!st.num_peers && !st.list_peers && !ti->priv())h.force_dht_announce();
+        }
+      }
       if(!pausing&&now>=next){connect(h,parsed);next=now+std::chrono::seconds(1);}
       std::vector<lt::alert*> alerts;session.pop_alerts(&alerts);bool paused=false;
-      for(auto a:alerts){if(lt::alert_cast<lt::torrent_paused_alert>(a)&&pausing)paused=true;if(auto e=lt::alert_cast<lt::file_error_alert>(a))throw std::runtime_error(e->message());}
+      for(auto a:alerts){discovery_alert(a,c,counts);if(lt::alert_cast<lt::torrent_paused_alert>(a)&&pausing)paused=true;if(auto e=lt::alert_cast<lt::file_error_alert>(a))throw std::runtime_error(e->message());}
       if(paused)break;
       if(pausing&&now>=pause_deadline)throw std::runtime_error("BT pause timed out; files retained for full recheck");
       std::this_thread::sleep_for(std::chrono::milliseconds(100));

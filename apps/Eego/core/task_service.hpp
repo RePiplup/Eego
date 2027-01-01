@@ -18,7 +18,7 @@ struct ServiceTask {
   ULONGLONG sampled=0;uint64_t sample_bytes=0;double speed=0;
   bool recheck_required=false;
   std::string url,path,expected,digest,error,worker_error;
-  bool browser_authorization_needed=false;
+  bool browser_authorization_needed=false,automatic_capture=false;
   std::string browser_file;
   ULONGLONG browser_update=0;
   uint64_t bytes=0,total=0;

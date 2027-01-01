@@ -40,9 +40,11 @@ struct Handle {
   }
 };
 void check(bool ok) {
-  if (!ok)
-    throw std::runtime_error("FileStore Windows error " +
-                             std::to_string(GetLastError()));
+  if (ok) return;
+  const auto error=GetLastError();
+  if(error==ERROR_DISK_FULL || error==ERROR_HANDLE_DISK_FULL)
+    throw std::runtime_error("磁盘空间不足，请释放空间后重试。");
+  throw std::runtime_error("FileStore Windows error " + std::to_string(error));
 }
 Handle open(std::filesystem::path const &p, DWORD mode,
             DWORD creation = OPEN_EXISTING) {
@@ -95,6 +97,15 @@ void FileStore::barrier() {
   enqueue([p] { p->set_value(); });
   f.get();
 }
+void FileStore::require_space(std::filesystem::path const &directory, std::uint64_t bytes) {
+  if(!bytes)return;
+  std::error_code ec;
+  auto space=std::filesystem::space(directory.empty()?std::filesystem::path(L"."):directory,ec);
+  if(!ec && space.available<bytes) {
+    const auto missing=bytes-space.available;
+    throw std::runtime_error("磁盘空间不足，至少还需 "+std::to_string(1+(missing-1)/1048576)+" MiB。请释放空间后重试，或在其他目录新建任务。");
+  }
+}
 void FileStore::prepare(std::filesystem::path const &p, std::uint64_t size,
                         bool existing, bool sparse) {
   if (existing) {
@@ -104,10 +115,17 @@ void FileStore::prepare(std::filesystem::path const &p, std::uint64_t size,
   }
   if (!p.parent_path().empty())
     std::filesystem::create_directories(p.parent_path());
-  auto f = open(p, GENERIC_WRITE, CREATE_NEW);
+  auto f = open(p, GENERIC_WRITE | DELETE, CREATE_NEW);
   if(sparse) { DWORD returned=0; check(DeviceIoControl(f.h,FSCTL_SET_SPARSE,nullptr,0,nullptr,0,&returned,nullptr)); }
-  seek(f.h, size);
-  check(SetEndOfFile(f.h));
+  try {
+    seek(f.h, size);
+    check(SetEndOfFile(f.h));
+  } catch (...) {
+    // Only the exclusively created file, never a pathname reopened after failure.
+    FILE_DISPOSITION_INFO remove{TRUE};
+    SetFileInformationByHandle(f.h,FileDispositionInfo,&remove,sizeof(remove));
+    throw;
+  }
   notify_created(p, {});
 }
 void FileStore::write(std::filesystem::path const &p, std::uint64_t off,

@@ -218,11 +218,11 @@ public:
                 return id;
             }
         }
-        auto response=transact({{"op",torrent?"torrent":"create"},{torrent?"file":"url",input},{"destination",savePath},{"filename",filename},{"browserDownload",!torrent}});
+        auto response=transact({{"op",torrent?"torrent":"create"},{torrent?"file":"url",input},{"destination",savePath},{"filename",filename},{"browserDownload",!torrent},{"automatic",automatic}});
         const int id=response.value("ok").toBool()?response.value("id").toInt():0;
         if(automatic && id>0){
             pendingCaptures.insert(id);
-            QTimer::singleShot(90000,this,[this,id]{pendingCaptures.remove(id);});
+            // Keep the capture cancellable until a terminal status, including long downloads.
         }
         return id;
     }
@@ -244,6 +244,7 @@ public:
         for(auto v:response.value("tasks").toArray()){
             auto t=v.toObject();if(t.value("id").toInt()!=id)continue;
             auto state=t.value("status").toString();
+            if(state=="completed"||state=="failed"||state=="paused")pendingCaptures.remove(id);
             if(state=="completed")return QFileInfo(t.value("path").toString()).isFile()?2:0;
             if(state=="failed")return t.value("error").toObject().value("code").toString()=="BROWSER_AUTHORIZATION_REQUIRED"?5:3;
             if(state=="paused")return 4;

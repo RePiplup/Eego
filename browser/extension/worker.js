@@ -17,6 +17,14 @@ async function browserRequest(url,item={}) {
   return message;
 }
 const HOST = 'org.handmadebt.bridge';
+// The desktop bridge can service a single synchronous transaction at a time.
+// Do not let one download's status poll interrupt another's create or fallback.
+let desktopQueue = Promise.resolve();
+function sendToDesktop(message) {
+  const result = desktopQueue.then(()=>chrome.runtime.sendNativeMessage(HOST,message));
+  desktopQueue = result.catch(()=>{});
+  return result;
+}
 const AUTH_HINT_TTL = 120000;
 let authSequence = 0;
 let activeAuthContext = null;
@@ -40,7 +48,7 @@ async function maybeOfferAuthorization(context) {
 async function monitorManualTask(taskId, context, library) {
   for(let i=0;i<60;i++) {
     if(context!==activeAuthContext)return;
-    const state=await chrome.runtime.sendNativeMessage(HOST,{task_id:taskId,...(library?{library}:{})});
+    const state=await sendToDesktop({task_id:taskId,...(library?{library}:{})});
     if(!state?.accepted||state.task_id!==taskId)return;
     if(state.status===5){await maybeOfferAuthorization(context);return;}
     if(state.status!==1)return;
@@ -55,7 +63,7 @@ async function report(message, ok) {
 async function send(url) {
   if (!/^(https?:\/\/|magnet:\?)/.test(url || '')) throw new Error('仅支持 HTTP、HTTPS 和 Magnet 链接');
   const context=await beginAuthorizationContext(url);
-  const result = await chrome.runtime.sendNativeMessage(HOST, await browserRequest(url));
+  const result = await sendToDesktop(await browserRequest(url));
   if (!result?.accepted) throw new Error('HandmadeBT 未确认保存任务');
   await report('已交给 HandmadeBT，下载结果请查看任务窗口。', true);
   if(Number.isSafeInteger(result.task_id)&&context.origin)monitorManualTask(result.task_id,context,result.library).catch(()=>{});
@@ -141,7 +149,7 @@ async function trackBrowserFile(item, query = {}) {
       continue;
     }
     if (!query.task_id && !(await chrome.storage.local.get('capture')).capture) return;
-    const reply = await chrome.runtime.sendNativeMessage(HOST, {
+    const reply = await sendToDesktop({
       ...query, url:source || url, browserState:file.state, path:complete ? file.filename : '',
       received:complete && file.fileSize >= 0 ? file.fileSize : Math.max(0,file.bytesReceived || 0),
       total:Math.max(0,file.totalBytes || 0)
@@ -152,7 +160,10 @@ async function trackBrowserFile(item, query = {}) {
         await report(`浏览器已保存「${file.filename.split(/[\\/]/).pop()}」，已同步到 HandmadeBT 的已完成列表。`,true);
       return;
     }
-    if (file.state === 'interrupted') return;
+    if (file.state === 'interrupted') {
+      await report('浏览器未能完成下载，请返回原网页重试。',false);
+      return;
+    }
     await new Promise(resolve => setTimeout(resolve, 2000));
   }
 }
@@ -201,22 +212,32 @@ async function captureDownload(item) {
         !latest.paused || !freshDownload({...latest, paused:false}, settings.captureSince || 0))
       throw new Error('下载状态或接管设置已改变。');
     const url = latest.finalUrl || latest.url;
-    const context = await beginAuthorizationContext(url, latest.incognito);
+    await beginAuthorizationContext(url, latest.incognito);
     const request = await browserRequest(url, latest);
     const deadline = Date.now() + HANDOFF_WAIT_MS;
-    const result = await chrome.runtime.sendNativeMessage(HOST, {...request, automatic:true});
+    const result = await sendToDesktop({...request, automatic:true});
     if (!result?.accepted || !Number.isSafeInteger(result.task_id) || result.task_id <= 0)
       throw new Error('下载器未提供可核实的任务编号');
     const query = {task_id:result.task_id,...(result.library?{library:result.library}:{})};
     pendingQuery = query;
-    let state;
+    let state, receiving = false;
+    // Keep the original request paused until the native file has been verified
+    // and published. A first block alone is not a durable handoff.
     for (;;) {
       if (!await captureEnabled(item)) throw new Error('已关闭接管。');
-      if (Date.now() >= deadline) throw new Error('等待下载器接收数据超时。');
-      state = await chrome.runtime.sendNativeMessage(HOST, query);
+      if (!receiving && Date.now() >= deadline) throw new Error('等待下载器接收数据超时。');
+      state = await sendToDesktop(query);
+      if (state?.accepted && state.task_id===query.task_id && state.status===0) {
+        await new Promise(resolve=>setTimeout(resolve,300));
+        state = await sendToDesktop(query);
+      }
       if (!state?.accepted || state.task_id !== result.task_id) throw new Error('无法核实下载状态');
       if (!await captureEnabled(item)) throw new Error('已关闭接管。');
-      if (state.status !== 6) break;
+      if (state.status === 1 && !receiving) {
+        receiving = true;
+        await report('鹅鹅正在下载，浏览器保留原任务，待文件校验完成后取消。',true);
+      }
+      if (state.status !== 6 && state.status !== 1) break;
       const [pending] = await chrome.downloads.search({id:item.id});
       if (!pending || pending.startTime !== item.startTime || pending.state !== 'in_progress' || !pending.paused)
         throw new Error('浏览器下载状态已改变。');
@@ -232,7 +253,12 @@ async function captureDownload(item) {
       if (!item.incognito) await trackBrowserFile(latest, query);
       return;
     }
-    if (state.status !== 1 && state.status !== 2) throw new Error('HandmadeBT 未能开始下载，请查看任务窗口。');
+    if (state.status === 4) {
+      pendingQuery = null;
+      pausedItem = null;
+      return report('鹅鹅已暂停。请在鹅鹅中继续，或在浏览器中手动恢复，请勿同时下载。',false);
+    }
+    if (state.status !== 2) throw new Error('HandmadeBT 未能完成下载，请查看任务窗口。');
     const [current] = await chrome.downloads.search({id:item.id});
     if (current?.startTime === item.startTime && finishedFile(current) && state.status === 2)
       return await report('HandmadeBT 和浏览器均已保存文件，请检查下载目录。',true);
@@ -243,14 +269,15 @@ async function captureDownload(item) {
     await chrome.downloads.cancel(item.id);
     pendingQuery = null;
     handedOff = true;
-    await report('已由 HandmadeBT 接管，浏览器下载已停止；进度和后续错误请查看任务窗口。', true);
-    if(state.status===1)monitorManualTask(result.task_id,context,result.library).catch(()=>{});
+    await report('HandmadeBT 已校验并保存文件，浏览器原下载已取消。', true);
   } catch (e) {
     let fallback = '已保留浏览器下载。';
+    let withdrawn = false;
     if (pendingQuery) {
       try {
-        const result = await chrome.runtime.sendNativeMessage(HOST,{...pendingQuery,withdraw:true});
-        if (result?.status !== 4) e.message += '请检查下载器中是否已有同名任务。';
+        const result = await sendToDesktop({...pendingQuery,withdraw:true});
+        withdrawn = result?.accepted && result.task_id === pendingQuery.task_id && result.status === 4;
+        if (!withdrawn) e.message += '请检查下载器中是否已有同名任务。';
       } catch { e.message += '无法确认下载器任务是否暂停。'; }
     }
     if (pausedItem && !handedOff) {
@@ -263,6 +290,22 @@ async function captureDownload(item) {
       } catch (_) { fallback = '接管失败，请在浏览器中手动恢复下载。'; }
     }
     await report(fallback + e.message, false);
+    if (withdrawn && pausedItem) {
+      try {
+        // A pause request is asynchronous. Wait for file handles to close
+        // before reconciling the same task, including capture toggled off.
+        for (let attempt=0;attempt<30;++attempt) {
+          const status=await sendToDesktop(pendingQuery);
+          if(!status?.accepted || status.task_id!==pendingQuery.task_id) break;
+          if([3,4,5].includes(status.status))return await trackBrowserFile(pausedItem,pendingQuery);
+          if(status.status===2)break;
+          await new Promise(resolve=>setTimeout(resolve,500));
+        }
+        await report('请检查浏览器和鹅鹅中的任务状态，避免重复下载。',false);
+      } catch {
+        await report('浏览器下载状态未能同步，请在浏览器下载记录中查看。',false);
+      }
+    }
   }
 }
 let handoffs = 0;

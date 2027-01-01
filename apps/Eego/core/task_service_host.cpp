@@ -13,6 +13,33 @@
 #include <fstream>
 namespace fs=std::filesystem;
 using core::ServiceTask;
+
+// Only retire unmodified scratch files created by this automatic transfer.
+// Keep the browser file even when both programs use the same directory.
+static void retire_capture_files(ServiceTask &task,fs::path const&saved){
+  auto& inv=task.inventory;
+  if(!task.automatic_capture || inv.magnet)return;
+  for(auto suffix:{L".part",L".resume"}){
+    auto file=fs::path(inv.target.wstring()+suffix);
+    auto it=inv.entries.find(file);
+    if(it==inv.entries.end())continue;
+    try {
+      if(fs::equivalent(file,saved) || managed::identity(file)!=it->second)continue;
+      auto h=CreateFileW(file.c_str(),DELETE|FILE_READ_ATTRIBUTES,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
+      if(h==INVALID_HANDLE_VALUE)continue;
+      try{
+        if(managed::identity(file)==it->second){
+          FILE_DISPOSITION_INFO disposition{TRUE};
+          SetFileInformationByHandle(h,FileDispositionInfo,&disposition,sizeof(disposition));
+        }
+      }catch(...){}
+      CloseHandle(h);
+    }catch(...){}
+  }
+  // Browser records never grant deletion rights, even if cleanup failed.
+  inv.entries.clear();
+  inv.save();
+}
 // Runtime diagnostics on Windows can contain ANSI text. Keep valid UTF-8
 // intact, including UTF-8 paths embedded in a native error message.
 std::string json_text(const std::string& text) {
@@ -124,9 +151,10 @@ int wmain(int argc,wchar_t**argv){
         fresh.control.browser_download=true;
       }
       auto &task=service.find(id);
-      if(task.removing || task.url!=url || !task.control.browser_download || task.status!=4 ||
-         !task.expected.empty() || !task.inventory.entries.empty())
+      if(task.removing || task.url!=url || !task.control.browser_download || (task.status!=4 && !(task.status==2 && task.automatic_capture)) ||
+         !task.expected.empty() || (!task.automatic_capture && !task.inventory.entries.empty()))
         throw std::runtime_error("browser task changed");
+      if(task.status==2)task.status=4;
       task.bytes=received;
       task.total=total;
       task.browser_update=state=="in_progress"?GetTickCount64():0;
@@ -137,6 +165,7 @@ int wmain(int argc,wchar_t**argv){
         task.error.clear();
       }else task.error="请在浏览器下载记录中查看传输状态";
       if(!task.browser_update)service.persist();
+      if(state=="complete" && !service.storage_failed)retire_capture_files(task,path);
       service.publish_changes(true);
       result<<"\"id\":"<<id;
      }
@@ -149,7 +178,11 @@ int wmain(int argc,wchar_t**argv){
       auto ids=service.create(browser_bridge::wide(url),
           destination.empty()?qt_library::downloads(service.data_dir):fs::u8path(destination),
           filename.empty()?std::wstring{}:browser_bridge::wide(filename));
-      for(auto id:ids)service.find(id).control.browser_download=browserDownload;
+      for(auto id:ids){
+        auto& t=service.find(id);
+        t.control.browser_download=browserDownload;
+        t.automatic_capture=browserDownload && req.get<bool>("automatic",false);
+      }
       result<<"\"id\":"<<ids.back();
       service.start_next();
      }

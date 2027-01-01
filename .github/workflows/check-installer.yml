@@ -152,3 +152,36 @@ jobs:
             } until ($opened -or [datetime]::UtcNow -ge $limit)
             if (!$opened) { throw 'Updated UI did not relaunch with the packaged window title' }
           }
+      - name: Check low space and recovery on a disposable virtual disk
+        if: inputs.tag == 'v0.10.10' && inputs.previous_tag == ''
+        uses: actions/checkout@v4
+        with:
+          path: qa
+          persist-credentials: false
+          sparse-checkout: tests/eego_space.py
+          sparse-checkout-cone-mode: false
+      - name: Test known size and streaming writes after freeing space
+        if: inputs.tag == 'v0.10.10' && inputs.previous_tag == ''
+        shell: pwsh
+        env:
+          PYTHONUTF8: '1'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $image = Join-Path $env:RUNNER_TEMP ("eego-qa-" + [guid]::NewGuid() + '.vhd')
+          $script = "$image.txt"
+          Set-Content -LiteralPath $script -Value "create vdisk file=`"$image`" maximum=96 type=expandable" -Encoding ascii
+          diskpart /s $script
+          if ($LASTEXITCODE -or !(Test-Path -LiteralPath $image)) { throw 'Could not create temporary VHD' }
+          Mount-DiskImage -ImagePath $image -NoDriveLetter
+          try {
+            $disk = Get-DiskImage -ImagePath $image | Get-Disk
+            if (@($disk).Count -ne 1 -or $disk.IsBoot -or $disk.IsSystem -or $disk.Size -ne 96MB -or $disk.PartitionStyle -ne 'RAW') { throw 'Expected only the new 96 MiB VHD' }
+            $part = $disk | Initialize-Disk -PartitionStyle MBR -PassThru | New-Partition -UseMaximumSize -AssignDriveLetter
+            $vol = $part | Format-Volume -FileSystem NTFS -NewFileSystemLabel EegoTest -Confirm:$false
+            if (!$vol.DriveLetter -or $vol.Size -gt 96MB) { throw 'Invalid test volume' }
+            $dir = New-Item -ItemType Directory -Path "$($vol.DriveLetter):\scratch"
+            python qa/tests/eego_space.py "$env:LOCALAPPDATA/Programs/Eego/core/task_service_host_r3.exe" $dir.FullName
+            if ($LASTEXITCODE) { throw 'Low space recovery test failed' }
+          } finally {
+            Dismount-DiskImage -ImagePath $image
+          }

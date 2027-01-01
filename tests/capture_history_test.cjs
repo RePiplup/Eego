@@ -72,11 +72,20 @@ function env(store={capture:true}, current=item(), options={}) {
  assert.equal(small.messages.length,1);assert.equal(small.messages[0].browserState,'complete');passed++;
  for(const mode of ['disable','timeout']){
    const store={capture:true};
-   const f=env(store,item(),{sequence:[6,4],onMessage(msg){
+   const f=env(store,item(),{sequence:[6,4,4],onMessage(msg){
      if(msg.task_id && !msg.withdraw){if(mode==='disable')store.capture=false;else now+=31000;}
    }});
    await f.run(item());
-   assert.equal(f.messages.at(-1).withdraw,true);assert.equal(f.counts().cancels,0);assert.equal(f.counts().resumes,1);passed++;
+   assert.ok(f.messages.some(m=>m.withdraw));assert.equal(f.messages.at(-1).browserState,'complete');assert.equal(f.counts().cancels,0);assert.equal(f.counts().resumes,1);passed++;
+ }
+ for(const end of [2,3]){
+   const f=env({capture:true},item(),{sequence:[1,1,end]});
+   await f.run(item());
+   assert.equal(f.messages.filter(m=>m.task_id&&!m.browserState).length,3);
+   assert.equal(f.counts().cancels,Number(end===2));
+   assert.equal(f.counts().resumes,Number(end===3));
+   if(end===3)assert.equal(f.messages.at(-1).browserState,'complete');
+   passed++;
  }
  console.log(`${passed} capture history/race/dedup/fallback checks passed`);
 })().catch(e=>{console.error(e);process.exitCode=1;});

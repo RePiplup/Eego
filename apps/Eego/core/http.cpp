@@ -113,7 +113,7 @@ struct Response {
       target.append(c.lpszExtraInfo, c.dwExtraInfoLength);
     if (target.empty())
       target = L"/";
-    session.h = WinHttpOpen(L"HandmadeBT/0.8.2",
+    session.h = WinHttpOpen(L"Eego/0.10.10",
                             WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0);
     check(session.h != nullptr);
     check(WinHttpSetTimeouts(session.h, discovery?2000:5000, discovery?2000:5000, discovery?2500:10000, discovery?2500:10000));
@@ -274,7 +274,7 @@ int http_download(std::string const &url, std::string const &path, int segments,
   if (segments < 1 || segments > 16)
     throw std::runtime_error("segments must be 1..16");
   const auto started = std::chrono::steady_clock::now();
-  const std::uint64_t chunk = 256 * 1024;
+  constexpr uint64_t base_chunk=256*1024;
   auto out = std::filesystem::u8path(path), part = out;
   part += ".part";
   auto checkpoint = out;
@@ -350,6 +350,16 @@ int http_download(std::string const &url, std::string const &path, int segments,
   if (ranged && etag.empty())
     throw std::runtime_error("strong ETag required for safe segmented/resumed "
                              "download in this probe");
+  bool existing=std::filesystem::exists(part);
+  if (!resume && existing)
+    throw std::runtime_error("unowned partial file; refusing overwrite");
+  if (!streaming && (!existing || std::filesystem::file_size(part)==0))
+    FileStore::require_space(out.parent_path(),size);
+  // At most 65,536 SHA-256 entries (~4.1 MiB), also for multi-TiB resources.
+  uint64_t chunk=base_chunk;
+  while (size && (size-1)/chunk >= 65536) chunk*=2;
+  if (chunk > 256ULL*1024*1024)
+    throw std::runtime_error("单文件超过 16 TiB，当前版本不支持。");
   std::vector<int> done(size_t((size + chunk - 1) / chunk), 0);
   std::vector<std::string> hashes(done.size(), "-");
   if (resume && !streaming) {
@@ -360,9 +370,14 @@ int http_download(std::string const &url, std::string const &path, int segments,
           std::quoted(target) >> n >> c))
       throw std::runtime_error("truncated HTTP checkpoint");
     if (magic != (whole_file_retry ? "HTTPWHOLE2" : "HTTP2") || u != url || e != etag || target != identity ||
-        n != size || c != chunk)
+        n != size || (c != chunk && c != base_chunk))
       throw std::runtime_error("checkpoint identity mismatch");
-    for (auto &hash : hashes) {
+    // Older releases wrote one entry per 256 KiB. Validate those entries
+    // before merging fully verified groups. Re-fetch any incomplete group.
+    const bool migrate=c!=chunk;
+    bool blank=true, complete=true;
+    for (uint64_t offset=0;offset<size;offset+=c) {
+      std::string hash;
       if (!(f >> hash) ||
           (hash != "-" && (hash.size() != 64 ||
                            !std::all_of(hash.begin(), hash.end(), [](char c) {
@@ -370,14 +385,37 @@ int http_download(std::string const &url, std::string const &path, int segments,
                                     (c >= 'a' && c <= 'f');
                            }))))
         throw std::runtime_error("bad checkpoint");
+      blank &= hash=="-";
+      const auto index=offset/chunk;
+      if(!migrate)hashes[index]=hash;
+      else {
+        if(hash=="-")complete=false;
+        if(complete && existing && ranged){
+          auto b=FileStore::read(part,offset,size_t(std::min(c,size-offset)));
+          complete=sha256({b.data(),b.size()})==hash;
+        }
+        if(offset+c>=size || (offset+c)%chunk==0){
+          if(complete && existing && ranged){
+            auto b=FileStore::read(part,index*chunk,size_t(std::min(chunk,size-index*chunk)));
+            hashes[index]=sha256({b.data(),b.size()});
+          }
+          complete=true;
+        }
+      }
     }
     f >> std::ws;
     if (!f.eof())
       throw std::runtime_error("trailing checkpoint data");
+    if(!blank && !existing)throw std::runtime_error("checkpoint data file missing");
+    if(blank && existing && std::filesystem::file_size(part)==0){
+      // 0.10.9 could leave a zero-length file before recording its ID.
+      // Preserve it without replacement, even if the name was reused.
+      managed::identity(part,false);
+      auto backup=part;backup+=L".empty-"+std::to_wstring(GetTickCount64());
+      if(!MoveFileW(part.c_str(),backup.c_str()))throw std::runtime_error("无法保留原空文件，请检查下载目录后重试。");
+    }
   }
-  if (!resume && std::filesystem::exists(part))
-    throw std::runtime_error("unowned partial file; refusing overwrite");
-  bool existing = std::filesystem::exists(part);
+  existing = std::filesystem::exists(part);
   if (resume && !existing &&
       std::any_of(hashes.begin(), hashes.end(),
                   [](auto const &h) { return h != "-"; }))
@@ -485,6 +523,8 @@ int http_download(std::string const &url, std::string const &path, int segments,
       if (streaming && b.empty()) break;
       if (b.empty())
         throw std::runtime_error("truncated HTTP body");
+      if(streaming && (at==0 || at/1048576!=(at+b.size())/1048576))
+        FileStore::require_space(out.parent_path(),b.size());
       at += b.size();
       auto n = b.size();
       hash.update({b.data(), static_cast<std::ptrdiff_t>(b.size())});
@@ -544,7 +584,7 @@ int http_download(std::string const &url, std::string const &path, int segments,
               done[k] = 1;
               ++completed;
               if (control) control->verified += end - start + 1;
-              // Bound uncheckpointed completed data to two chunks (512 KiB).
+              // Bound uncheckpointed completed data to two adaptive chunks.
               // Save still flushes data before committing hashes; pause/error/end
               // always saves the remainder after all workers have stopped.
               if (completed % 2 == 0)
