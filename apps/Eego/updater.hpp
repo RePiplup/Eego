@@ -10,6 +10,7 @@ public:
     explicit Updater(QNetworkAccessManager &network) : network(network) {}
     Q_INVOKABLE void check(bool manual);
     bool launchInstaller() const;
+    static void cleanCache();
 signals:
     void installationReady();
 private:

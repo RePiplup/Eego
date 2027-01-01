@@ -1,0 +1,14 @@
+name: Browser regression tests
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  browser:
+    runs-on: windows-2022
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: node tests/capture_history_test.cjs
+      - run: node tests/authorization_hint_test.cjs

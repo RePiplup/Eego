@@ -60,9 +60,16 @@ std::string secure_dns_host(std::string const &url) {
   wchar_t module[32768];
   DWORD count = GetModuleFileNameW(nullptr, module, 32768);
   if (!count || count == 32768) return {};
-  std::ifstream list(std::filesystem::path(module).parent_path() / "secure-dns-hosts.txt");
+  auto config = std::filesystem::path(module).parent_path() / "secure-dns-hosts.txt";
+  wchar_t userFile[32768];
+  auto length = GetEnvironmentVariableW(L"EEGO_LIBRARY_DNS", userFile, 32768);
+  if (length && length < 32768) config = userFile;
+  std::ifstream list(config);
   std::string host(name.begin(), name.end()), line;
-  while (std::getline(list, line)) if (line == host) return host;
+  while (std::getline(list, line)) {
+    if (line.compare(0,3,"\xef\xbb\xbf")==0) line.erase(0,3);
+    if (line == host) return host;
+  }
   return {};
 }
 

@@ -27,6 +27,20 @@ QNetworkRequest request(const QUrl &url) {
 }
 }
 
+void Updater::cleanCache() {
+    const auto root=QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
+    if(root.isEmpty()) return;
+    QDir cache(root+"/updates");
+    if(QFileInfo(cache.path()).isSymLink() || QFileInfo(cache.path()).isJunction())return;
+    const auto current=QVersionNumber::fromString(QCoreApplication::applicationVersion());
+    const QRegularExpression pattern(R"(^Eego-(\d+\.\d+\.\d+)-windows-x64-setup\.exe$)");
+    for(const auto &entry:cache.entryInfoList(QDir::Files|QDir::NoSymLinks)){
+        const auto match=pattern.match(entry.fileName());
+        if(match.hasMatch() && QVersionNumber::fromString(match.captured(1))<=current)
+            cache.remove(entry.fileName());
+    }
+}
+
 void Updater::check(bool manual) {
     if (manual) reportResult = true;
     if (busy) return;

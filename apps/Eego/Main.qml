@@ -457,6 +457,7 @@ ApplicationWindow {
    RowLayout{
     Label{text:"Eego "+Qt.application.version;color:win.muted}
     Action{text:qsTr("检查更新");onClicked:appUpdater.check(true)}
+    Action{text:qsTr("备用 DNS");onClicked:downloadService.showDns()}
    }
    Label{text:qsTr("最多同时下载任务");font.bold:true;color:win.ink}
    RowLayout{

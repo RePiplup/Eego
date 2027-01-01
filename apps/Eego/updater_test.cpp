@@ -70,6 +70,15 @@ int main(int argc, char **argv) {
     QStandardPaths::setTestModeEnabled(true);
     const QString scenario = app.arguments().value(1);
     app.setApplicationVersion(scenario == "current" ? "0.10.2" : "0.10.1");
+    if (scenario=="cache") {
+        QDir cache(QStandardPaths::writableLocation(QStandardPaths::CacheLocation)+"/updates");
+        if(!cache.mkpath("."))return 10;
+        const QStringList samples={"Eego-0.10.0-windows-x64-setup.exe","Eego-0.10.1-windows-x64-setup.exe","Eego-0.10.2-windows-x64-setup.exe","other.exe"};
+        for(const auto &name:samples)if(!QFile(cache.filePath(name)).open(QIODevice::WriteOnly))return 11;
+        Updater::cleanCache();
+        for(int i=0;i<samples.size();++i)if(cache.exists(samples[i])!=(i>=2))return 12;
+        return 0;
+    }
     FixtureNetwork network;
     network.interruptOnce = scenario == "retry";
     const QByteArray bytes = network.interruptOnce ? QByteArray(4*1024*1024+57,'z') : QByteArray("fixture installer bytes");

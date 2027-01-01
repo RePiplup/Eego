@@ -36,7 +36,12 @@ def install_browser_files(stage, version):
     manifest.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf8")
     for name in ("popup.html", "popup.js", "worker.js"):
         path = extension / name
-        path.write_text(path.read_text(encoding="utf8").replace("HandmadeBT", "Eego"), encoding="utf8")
+        text = path.read_text(encoding="utf8").replace("HandmadeBT", "Eego")
+        if name == "popup.html":
+            text = text.split('<section id="authorization"',1)[0] + text.split("</section>",1)[1]
+        if name == "popup.js":
+            text = text.split("let pendingHint=",1)[0]
+        path.write_text(text, encoding="utf8")
     stamp_extension(extension)
     shutil.copy2(SOURCE / "apps/Eego/Browser-Setup.cmd", stage)
 
@@ -77,7 +82,7 @@ def package(build, qt, mingw, output):
         shutil.copy2(SOURCE / "apps/Eego/assets/lucide-LICENSE.txt", licenses)
         for component in ("gcc", "mingw-w64", "winpthreads"):
             shutil.copytree(mingw.parent/"licenses"/component, licenses/"MinGW"/component)
-        sources = stage / "sources"
+        sources = Path(temp) / "sources"
         sources.mkdir()
         (licenses / "Qt-SBOM").mkdir()
         for module in ("qtbase", "qtdeclarative", "qtsvg"):
@@ -95,6 +100,15 @@ def package(build, qt, mingw, output):
                         dest.parent.mkdir(exist_ok=True)
                         dest.write_bytes(tar.extractfile(member).read())
         write_sources(SOURCE, sources / "HandmadeBT-source.zip")
+        source_name = f"Eego-{version}-sources.zip"
+        with zipfile.ZipFile(Path(temp)/source_name, "x", zipfile.ZIP_STORED) as archive:
+            for path in sorted(sources.iterdir()):
+                archive.write(path, path.name)
+        (stage/"SOURCES.txt").write_text(
+            "Corresponding source, build scripts and Qt sources for this version:\n"
+            f"https://github.com/RePiplup/Eego/releases/download/v{version}/{source_name}\n"
+            "See apps/Eego/README.md in HandmadeBT-source.zip for build and library replacement instructions.\n",
+            encoding="utf8")
         files = sorted(p for p in stage.rglob("*") if p.is_file())
         hashes = {p.relative_to(stage).as_posix(): digest(p) for p in files}
         manifest = stage/"manifest.json"
@@ -106,6 +120,7 @@ def package(build, qt, mingw, output):
         with zipfile.ZipFile(draft) as bundle:
             if bundle.testzip() is not None:
                 raise ValueError("Package verification failed")
+        (Path(temp)/source_name).replace(output.parent/source_name)
         draft.replace(output)
 
 

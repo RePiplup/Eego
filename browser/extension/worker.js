@@ -31,6 +31,7 @@ async function beginAuthorizationContext(url, incognito=false) {
   return context;
 }
 async function maybeOfferAuthorization(context) {
+  if (chrome.runtime.getManifest && !chrome.runtime.getManifest().optional_permissions?.includes('cookies')) return;
   if (context !== activeAuthContext || context.incognito || !context.origin || Date.now() >= context.expiresAt) return;
   if (await chrome.permissions.contains(permissionFor(context.origin))) return;
   if (context !== activeAuthContext) return;
@@ -86,7 +87,7 @@ function generatedSource(item) {
 function freshDownload(item, enabledSince = 0) {
   const started = Date.parse(item?.startTime);
   const now = Date.now();
-  return Number.isSafeInteger(item?.id) && item.id >= 0 &&
+  return !item?.incognito && Number.isSafeInteger(item?.id) && item.id >= 0 &&
     ((item.state === 'in_progress' && !item.paused) || finishedFile(item)) &&
     Number.isFinite(started) && started >= enabledSince &&
     started <= now && now - started <= CAPTURE_MAX_AGE_MS &&
@@ -134,7 +135,8 @@ async function trackBrowserFile(item, query = {}) {
     // Object URLs only exist in this browser. Never submit them to the HTTP
     // engine or persist the opaque object identifier.
     if (!query.task_id && !complete) {
-      if (file.state === 'interrupted' || file.paused) return;
+      if (file.state === 'interrupted' || !(await captureEnabled(file))) return;
+      // A pause is temporary. Keep the existing claim so completion cannot race onChanged.
       await new Promise(resolve => setTimeout(resolve, 500));
       continue;
     }
@@ -154,7 +156,14 @@ async function trackBrowserFile(item, query = {}) {
     await new Promise(resolve => setTimeout(resolve, 2000));
   }
 }
+async function captureEnabled(item) {
+  const settings = await chrome.storage.local.get(['capture','captureSince']);
+  return settings.capture && Date.parse(item.startTime) >= (settings.captureSince || 0);
+}
+const HANDOFF_WAIT_MS = 30000;
 async function captureDownload(item) {
+  if (item.incognito) return;
+  let pendingQuery = null;
   let pausedItem = null;
   let handedOff = false;
   try {
@@ -194,14 +203,19 @@ async function captureDownload(item) {
     const url = latest.finalUrl || latest.url;
     const context = await beginAuthorizationContext(url, latest.incognito);
     const request = await browserRequest(url, latest);
-    const result = await chrome.runtime.sendNativeMessage(HOST, request);
+    const deadline = Date.now() + HANDOFF_WAIT_MS;
+    const result = await chrome.runtime.sendNativeMessage(HOST, {...request, automatic:true});
     if (!result?.accepted || !Number.isSafeInteger(result.task_id) || result.task_id <= 0)
       throw new Error('下载器未提供可核实的任务编号');
     const query = {task_id:result.task_id,...(result.library?{library:result.library}:{})};
+    pendingQuery = query;
     let state;
     for (;;) {
+      if (!await captureEnabled(item)) throw new Error('已关闭接管。');
+      if (Date.now() >= deadline) throw new Error('等待下载器接收数据超时。');
       state = await chrome.runtime.sendNativeMessage(HOST, query);
       if (!state?.accepted || state.task_id !== result.task_id) throw new Error('无法核实下载状态');
+      if (!await captureEnabled(item)) throw new Error('已关闭接管。');
       if (state.status !== 6) break;
       const [pending] = await chrome.downloads.search({id:item.id});
       if (!pending || pending.startTime !== item.startTime || pending.state !== 'in_progress' || !pending.paused)
@@ -209,6 +223,7 @@ async function captureDownload(item) {
       await new Promise(resolve => setTimeout(resolve, 1000));
     }
     if (state.status === 3 || state.status === 5) {
+      pendingQuery = null;
       const [original] = await chrome.downloads.search({id:item.id});
       if (original?.startTime !== item.startTime) throw new Error('浏览器任务已改变。');
       if (original.paused && original.state === 'in_progress') await chrome.downloads.resume(item.id);
@@ -224,12 +239,20 @@ async function captureDownload(item) {
     if (!current || current.startTime !== item.startTime || current.state !== 'in_progress' || !current.paused ||
         (current.danger && current.danger !== 'safe') || (current.finalUrl || current.url) !== url)
       throw new Error('浏览器下载状态已改变，未自动取消。');
+    if (!await captureEnabled(item)) throw new Error('已关闭接管。');
     await chrome.downloads.cancel(item.id);
+    pendingQuery = null;
     handedOff = true;
     await report('已由 HandmadeBT 接管，浏览器下载已停止；进度和后续错误请查看任务窗口。', true);
     if(state.status===1)monitorManualTask(result.task_id,context,result.library).catch(()=>{});
   } catch (e) {
     let fallback = '已保留浏览器下载。';
+    if (pendingQuery) {
+      try {
+        const result = await chrome.runtime.sendNativeMessage(HOST,{...pendingQuery,withdraw:true});
+        if (result?.status !== 4) e.message += '请检查下载器中是否已有同名任务。';
+      } catch { e.message += '无法确认下载器任务是否暂停。'; }
+    }
     if (pausedItem && !handedOff) {
       try {
         const [current] = await chrome.downloads.search({id:pausedItem.id});

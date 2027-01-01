@@ -41,14 +41,22 @@ int wmain(int argc,wchar_t **argv) {
       task_id=unsigned(browser_bridge::handoff(browser_bridge::wide(url),browser_bridge::wide(bytes),cls));
       accepted=task_id>0;
     } else if(json.get_child_optional("task_id")) {
-      browser_session::fields(json,{"task_id","library"});
+      browser_session::fields(json,{"task_id","library","withdraw"});
       if(auto token=json.get_optional<std::string>("library");token && *token!=library)
         throw std::runtime_error("task library changed");
       auto value=json.get<std::string>("task_id");
       if(value.empty()||value.size()>9||value.find_first_not_of("0123456789")!=value.npos)throw std::runtime_error("invalid task id");
-      task_id=std::stoul(value);query=true;status=unsigned(browser_bridge::task_status(task_id,cls));accepted=true;
+      task_id=std::stoul(value);query=true;if(json.get<bool>("withdraw",false)) {
+        auto target=FindWindowW(cls.c_str(),nullptr);
+        if(!task_id || !browser_bridge::qt_target(target))throw std::runtime_error("no desktop");
+        status=unsigned(browser_bridge::exchange(target,std::to_wstring(task_id),0x48425441));
+      } else status=unsigned(browser_bridge::task_status(task_id,cls));
+      accepted=true;
     } else if(json.get_child_optional("url")) {
+      bool automatic=json.get<bool>("automatic",false);
+      json.erase("automatic");
       auto request=browser_session::parse(json);
+      if(automatic)json.put("automatic","1");
       std::ostringstream canonical;boost::property_tree::write_json(canonical,json,false);
       task_id=unsigned(browser_bridge::handoff(browser_bridge::wide(request.url),browser_bridge::wide(canonical.str()),cls));accepted=task_id>0;
     } else throw std::runtime_error("unsupported message");

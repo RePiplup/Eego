@@ -68,6 +68,14 @@ int wmain(int argc,wchar_t**argv){
  try{
   if(argc!=3||std::wstring(argv[1])!=L"--data-dir")throw std::runtime_error("usage: task_service_host --data-dir DIRECTORY");
   core::TaskService service;service.data_dir=fs::absolute(argv[2]).lexically_normal();fs::create_directories(service.data_dir);
+  auto dns = service.data_dir / L"secure-dns-hosts.txt";
+  std::error_code dnsError;
+  if (!fs::exists(dns, dnsError)) {
+    wchar_t module[32768];
+    auto n = GetModuleFileNameW(nullptr, module, 32768);
+    if(n && n < 32768) fs::copy_file(fs::path(module).parent_path()/L"secure-dns-hosts.txt",dns,fs::copy_options::skip_existing,dnsError);
+  }
+  SetEnvironmentVariableW(L"EEGO_LIBRARY_DNS",dns.c_str());
   service.instance_lock=std::make_unique<core::TaskLock>(service.data_dir/L"ui.lock");service.load_tasks();
   auto input=GetStdHandle(STD_INPUT_HANDLE);std::string buffer;bool quitting=false;
   while(!quitting){

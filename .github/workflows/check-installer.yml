@@ -97,7 +97,22 @@ jobs:
             & "$app/Browser-Setup.cmd"
             if ($LASTEXITCODE) { throw 'Browser setup failed' }
           }
+          $testDns = [version]$env:RELEASE_TAG.Substring(1) -ge [version]'0.10.9'
+          if ($testDns) {
+            Set-Content "$app/core/secure-dns-hosts.txt" 'example.invalid' -Encoding ascii
+            if (Test-Path "$library/secure-dns-hosts.txt") {
+              Set-Content "$library/secure-dns-hosts.txt" 'custom.invalid' -Encoding ascii
+            }
+          }
           Install-Eego $installer
+          if ($testDns) {
+            if ((Get-Content "$app/core/secure-dns-hosts.txt") -ne 'example.invalid') { throw 'Legacy DNS configuration overwritten' }
+            if (Test-Path "$app/sources/qtbase-everywhere-src-6.8.3.tar.xz" -PathType Leaf) {
+              throw 'Previous source archive retained'
+            }
+            if (!(Test-Path "$app/SOURCES.txt")) { throw 'Missing source link' }
+            if ($installer.Length -gt 50MB) { throw 'Installer size regression' }
+          }
           if ([version]$env:RELEASE_TAG.Substring(1) -ge [version]'0.10.6') {
             $guide = Join-Path $app 'browser\Enable-EdgeAssistant.ps1'
             $shortcutPath = Join-Path ([Environment]::GetFolderPath('Programs')) 'Eego\启用 Edge 下载助手.lnk'
@@ -116,6 +131,10 @@ jobs:
           if ((Get-FileHash "$library/tasks.record").Hash -ne $record.Hash) { throw 'Task record changed during install' }
           if ((Get-Content "$downloads/upgrade-fixture.bin") -ne 'preserve this file') { throw 'Download changed' }
           $listed = @('{"op":"list","requestId":"check"}', $stop) | & $service --data-dir $library
+          if ($testDns) {
+            $expectedDns = if ($env:PREVIOUS_TAG -and [version]$env:PREVIOUS_TAG.Substring(1) -lt [version]'0.10.9') { 'example.invalid' } else { 'custom.invalid' }
+            if ((Get-Content "$library/secure-dns-hosts.txt" -Raw).Trim() -ne $expectedDns) { throw 'DNS migration failed' }
+          }
           if ($LASTEXITCODE -or $id -notin ($listed[0] | ConvertFrom-Json).tasks.id) { throw 'Saved task could not be reopened' }
           foreach ($browser in 'Microsoft/Edge','Google/Chrome') {
             $key = Get-Item "HKCU:/Software/$browser/NativeMessagingHosts/org.handmadebt.bridge"

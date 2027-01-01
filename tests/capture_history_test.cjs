@@ -1,7 +1,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
-const source = fs.readFileSync(require('node:path').join(__dirname,'../browser/extension/worker.js'),'utf8');
+const source = fs.readFileSync(process.argv[2] || require('node:path').join(__dirname,'../browser/extension/worker.js'),'utf8');
 let now=1800000000000;
 const item=(extra={})=>({id:1,startTime:new Date(now-1000).toISOString(),state:'in_progress',paused:false,url:'https://example.test/file',danger:'safe',...extra});
 function env(store={capture:true}, current=item(), options={}) {
@@ -13,7 +13,7 @@ function env(store={capture:true}, current=item(), options={}) {
       if(options.finishOnPause)Object.assign(current,{state:'complete',paused:false,filename:'C:/Downloads/tiny.pdf',fileSize:4});
     },async resume(){resumes++;current.paused=false;
       Object.assign(current,{state:'complete',filename:'C:/Downloads/example.pdf',fileSize:200,bytesReceived:200,totalBytes:200});},async cancel(){if(options.failCancel)throw Error("cancel failed");cancels++;current.state="interrupted";}},
-    runtime:{onInstalled:noop,onMessage:noop,async sendNativeMessage(host,msg){messages.push(msg);sends++;if(options.failHost)throw Error('offline');return {accepted:true,task_id:1,status:(msg.task_id ? options.sequence?.shift() : undefined)??options.status??2};}},
+    runtime:{onInstalled:noop,onMessage:noop,async sendNativeMessage(host,msg){messages.push(msg);sends++;options.onMessage?.(msg);if(options.failHost)throw Error('offline');return {accepted:true,task_id:1,status:(msg.task_id ? options.sequence?.shift() : undefined)??options.status??2};}},
     contextMenus:{onClicked:noop,create(){}},action:{async setBadgeText(){},async setBadgeBackgroundColor(){}},
     permissions:{async contains(){if(options.completeDuringCookie && !current.paused)current.state='complete';return false;}}};
   const sandbox=vm.createContext({chrome,URL,Date:class extends Date{static now(){return now;}},setTimeout,navigator:{userAgent:'fixture'}});
@@ -63,5 +63,20 @@ function env(store={capture:true}, current=item(), options={}) {
  await protectedFile.run(item());assert.equal(protectedFile.messages.at(-1).browserState,'complete');
  assert.equal(protectedFile.messages.at(-1).task_id,1);assert.equal(protectedFile.messages.at(-1).received,200);passed++;
  const cancelFailure=env({capture:true},item(),{failCancel:true});await cancelFailure.run(item());assert.equal(cancelFailure.counts().resumes,1);passed++;
+ await rejected('private ordinary transfer',item({incognito:true,totalBytes:65536}));
+ const file=item({totalBytes:1000}), small=env({capture:true},file);
+ const tracking=small.run(file);
+ setTimeout(()=>file.paused=true,40);
+ setTimeout(()=>Object.assign(file,{paused:false,state:'complete',filename:'C:/a.txt',fileSize:1000}),650);
+ await tracking;await small.changed(completedEvent);
+ assert.equal(small.messages.length,1);assert.equal(small.messages[0].browserState,'complete');passed++;
+ for(const mode of ['disable','timeout']){
+   const store={capture:true};
+   const f=env(store,item(),{sequence:[6,4],onMessage(msg){
+     if(msg.task_id && !msg.withdraw){if(mode==='disable')store.capture=false;else now+=31000;}
+   }});
+   await f.run(item());
+   assert.equal(f.messages.at(-1).withdraw,true);assert.equal(f.counts().cancels,0);assert.equal(f.counts().resumes,1);passed++;
+ }
  console.log(`${passed} capture history/race/dedup/fallback checks passed`);
 })().catch(e=>{console.error(e);process.exitCode=1;});

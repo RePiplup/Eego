@@ -13,6 +13,8 @@
 #include <QTemporaryFile>
 #include <QCommandLineParser>
 #include <QDir>
+#include <QSet>
+#include <QPushButton>
 #include <QIcon>
 #include <QMenu>
 #include <QSystemTrayIcon>
@@ -179,7 +181,27 @@ public:
             {"path",path},{"state",state},{"received",message.value("received")},{"total",message.value("total")}});
         return response.value("ok").toBool()?response.value("id").toInt():0;
     }
-    int external(const QString &input, bool torrent, const QString &filename = {}) {
+    QSet<int> pendingCaptures;
+    int withdrawCapture(int id) {
+        if (!pendingCaptures.remove(id)) return 0;
+        return transact({{"op","pause"},{"id",id}}).value("ok").toBool()?4:0;
+    }
+    Q_INVOKABLE void showDns() {
+        const auto path=QFileInfo(settings->fileName()).dir().filePath("secure-dns-hosts.txt");
+        QFile file(path);
+        if(!file.open(QIODevice::ReadOnly|QIODevice::Text)){
+            QMessageBox::warning(nullptr,tr("备用 DNS"),tr("无法读取配置文件。"));
+            return;
+        }
+        const QString hosts=QString::fromUtf8(file.readAll()).trimmed();
+        QMessageBox box(QMessageBox::Information,tr("备用 DNS"),
+            tr("仅当以下 HTTPS 域名首次连接失败时，鹅鹅才会向 Google DNS 查询域名。每行填写一个小写域名，清空文件即可关闭。保存后对新请求生效。\n\n%1").arg(hosts.isEmpty()?tr("已关闭"):hosts),QMessageBox::Close);
+        box.setTextFormat(Qt::PlainText);
+        auto edit=box.addButton(tr("编辑列表"),QMessageBox::ActionRole);
+        box.exec();
+        if(box.clickedButton()==edit)QProcess::startDetached(qEnvironmentVariable("SystemRoot")+"/System32/notepad.exe",{QDir::toNativeSeparators(path)});
+    }
+    int external(const QString &input, bool torrent, const QString &filename = {}, bool automatic=false) {
         if(!pendingExternal.isEmpty()||closing||!validDirectory(savePath))return 0;
         if(!torrent){
             auto existing=transact({{"op","list"}});
@@ -192,11 +214,17 @@ public:
                     auto reply=transact({{"op","retry"},{"id",id},{"browserDownload",true}});
                     if(!reply.value("ok").toBool())return 0;
                 }
+                pendingCaptures.remove(id);
                 return id;
             }
         }
         auto response=transact({{"op",torrent?"torrent":"create"},{torrent?"file":"url",input},{"destination",savePath},{"filename",filename},{"browserDownload",!torrent}});
-        return response.value("ok").toBool()?response.value("id").toInt():0;
+        const int id=response.value("ok").toBool()?response.value("id").toInt():0;
+        if(automatic && id>0){
+            pendingCaptures.insert(id);
+            QTimer::singleShot(90000,this,[this,id]{pendingCaptures.remove(id);});
+        }
+        return id;
     }
     QJsonObject transact(QJsonObject request) {
         if(!pendingExternal.isEmpty()||closing)return {};
@@ -397,6 +425,7 @@ int main(int argc, char **argv) {
         if(!d||!d->lpData||d->cbData<2||d->cbData>65536||d->cbData%2)return 0;
         auto chars=static_cast<wchar_t*>(d->lpData);if(chars[d->cbData/2-1]!=0)return 0;
         auto text=QString::fromWCharArray(chars,int(d->cbData/2-1));
+        if(d->dwData==0x48425441)return service.withdrawCapture(text.toInt());
         if(d->dwData==0x48425438)return service.externalStatus(text.toInt());
         if(d->dwData==0x48425440)return service.external(text,true);
         if(d->dwData!=0x48425437&&d->dwData!=0x48425439)return 0;
@@ -407,7 +436,7 @@ int main(int argc, char **argv) {
         bool update=message.contains("browserState");
         bool present=!update || !message.contains("task_id");
         if(present && restoreWindow)restoreWindow();
-        int id=update?service.browserUpdate(message):service.external(text,false,filename);
+        int id=update?service.browserUpdate(message):service.external(text,false,filename,message.value("automatic").toString()=="1");
         if(id && present)emit service.browserCreated(id);
         return id;
     };
@@ -445,7 +474,10 @@ int main(int argc, char **argv) {
     if(!bridge)return 3;
     if(!openInput.isEmpty())service.importTorrent(openInput);
     ReleaseMutex(gate.h);gate.held=false;
-    if (!options.isSet("data-dir")) QTimer::singleShot(1500, &updater, [&updater]{ updater.check(false); });
+    if (!options.isSet("data-dir")) QTimer::singleShot(1500, &updater, [&updater,&service]{
+        if(service.available()) Updater::cleanCache();
+        updater.check(false);
+    });
     const int result = app.exec();
     if (!updater.launchInstaller()) {
         QMessageBox::warning(nullptr,QObject::tr("更新未启动"),QObject::tr("Windows 无法启动安装程序，请重新打开 Eego 后重试。"));
