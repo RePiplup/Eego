@@ -50,6 +50,7 @@ jobs:
         shell: pwsh
         env:
           RELEASE_TAG: ${{ inputs.tag }}
+          PREVIOUS_TAG: ${{ inputs.previous_tag }}
         run: |
           $installer = (Get-Item *-setup.exe).FullName
           $app = Join-Path $env:LOCALAPPDATA 'Programs/Eego'
